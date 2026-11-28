@@ -166,8 +166,9 @@ fn checkRepresentationCosts(comptime Executable: type) !void {
     );
     inline for (representations.values[0..representations.count]) |entry| {
         const representation = entry.?;
-        const selected_graph = comptime analysis.LayoutAnalysis(capacity).applySelection(graph, representation.layout_regions);
-        const expected = comptime analysis.LocalCost.estimate(capacity, selected_graph, representation.*);
+        const selections = comptime internal.search.ExecutableSearch(capacity).materialize(representation);
+        const selected_graph = comptime analysis.LayoutAnalysis(capacity).applySelection(graph, selections.layout_regions);
+        const expected = comptime analysis.LocalCost.estimate(capacity, selected_graph, selections);
         try std.testing.expectEqualDeep(expected, representation.local_cost);
     }
 }

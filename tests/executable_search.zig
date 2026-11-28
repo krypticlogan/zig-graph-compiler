@@ -138,7 +138,11 @@ test "expression liveness distinguishes a chain from a wide reduction tree" {
     };
     const chain_live = comptime Cost.peakLiveValues(.{ .instructions = &chain });
     const wide_live = comptime Cost.peakLiveValues(.{ .instructions = &wide });
+    const summary = comptime Cost.summarize(.{ .instructions = &chain }, 3);
     try std.testing.expect(chain_live < wide_live);
+    try std.testing.expectEqual(chain_live, summary.facts.peak_live_values);
+    try std.testing.expectEqual(@as(u128, 16), summary.operation_work);
+    try std.testing.expect(summary.usesInput(0) and summary.usesInput(1) and !summary.usesInput(2));
     try std.testing.expectEqual(@as(u128, 0), Cost.registerPressureWork(100, 8, chain_live + 5));
     try std.testing.expect(Cost.registerPressureWork(100, 8, wide_live + 5) > 0);
 }
@@ -158,17 +162,19 @@ test "contraction analysis choices lower to distinct specialized plans" {
     };
     const baseline = comptime internal.planning.Lowering(capacity).lower(
         Executable.semantic_graph,
-        Executable.semantic_analysis_result.dependencies.topological_order,
+        &Executable.semantic_analysis_result,
         .{},
         .{},
         baseline_strategies,
+        .{},
     );
     const scalar = comptime internal.planning.Lowering(capacity).lower(
         Executable.semantic_graph,
-        Executable.semantic_analysis_result.dependencies.topological_order,
+        &Executable.semantic_analysis_result,
         .{},
         .{},
         scalar_strategies,
+        .{},
     );
     try std.testing.expectEqual(.output_columns, baseline.nodes[0].?.op.compute.kernel.contraction.strategy);
     try std.testing.expectEqual(.scalar, scalar.nodes[0].?.op.compute.kernel.contraction.strategy);

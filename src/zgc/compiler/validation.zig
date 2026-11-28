@@ -5,6 +5,7 @@ const Tensor = @import("../core/tensor.zig");
 const layout_ops = @import("../kernels/layout.zig");
 const Plan = @import("../execution/execution.zig");
 const fusion = @import("optimization/fusion/expression.zig");
+const Cost = @import("analysis/cost.zig");
 const matmul = @import("planning/contraction.zig");
 
 /// Validates the constructed semantic graph before analysis.
@@ -316,7 +317,11 @@ pub fn FinalValidation(comptime capacity: Graph.Capacity) type {
             if (plan.segments.len == 0) @compileError("segmented map plan requires at least one segment");
             if (plan.vector_width == 0) @compileError("segmented map vector width must be nonzero");
             const output = outputs[0];
+            const used_inputs = if (expression) |program| Cost.inputUsage(program, inputs.len) else null;
+            if (expression) |program| validateElementwiseProgramTypes(program, inputs, output.dtype);
             var written_elements: usize = 0;
+            var last_expression_shape: ?[Plan.MapPlan.SegmentedPlan.max_rank]usize = null;
+            var last_expression_rank: usize = 0;
             for (plan.segments) |segment| {
                 if (segment.rank != output.shape.rank) @compileError("remap segment rank must match its output");
                 var destination_max: isize = @intCast(segment.destination_offset);
@@ -335,7 +340,14 @@ pub fn FinalValidation(comptime capacity: Graph.Capacity) type {
                 if (segment.expression_value) |value| {
                     const program = expression orelse @compileError("expression segment requires an expression body");
                     const shape = segment.expression_shape[0..segment.expression_rank];
-                    validateElementwiseProgramForShape(program, inputs, shape, output.dtype);
+                    if (last_expression_shape == null or
+                        last_expression_rank != shape.len or
+                        !std.mem.eql(usize, last_expression_shape.?[0..last_expression_rank], shape))
+                    {
+                        validateElementwiseInputsForShape(&used_inputs, inputs, shape);
+                        last_expression_shape = segment.expression_shape;
+                        last_expression_rank = shape.len;
+                    }
                     validateExpressionResult(program, value, inputs, output.dtype);
                     var expression_max: isize = @intCast(segment.expression_offset);
                     for (0..segment.rank) |axis| {
@@ -636,11 +648,28 @@ pub fn FinalValidation(comptime capacity: Graph.Capacity) type {
             comptime shape: []const usize,
             comptime output_dtype: @import("../storage/dtype.zig").Dtype,
         ) void {
-            if (program.instructions.len == 0) @compileError("fused elementwise program must contain an instruction");
+            const used_inputs = Cost.inputUsage(program, inputs.len);
+            validateElementwiseInputsForShape(&used_inputs, inputs, shape);
+            validateElementwiseProgramTypes(program, inputs, output_dtype);
+        }
+
+        fn validateElementwiseInputsForShape(
+            comptime used_inputs: []const bool,
+            comptime inputs: anytype,
+            comptime shape: []const usize,
+        ) void {
             for (inputs, 0..) |input, input_index| {
-                if (!programUsesInput(program, input_index)) continue;
+                if (!used_inputs[input_index]) continue;
                 if (!broadcastsToShape(input, shape)) @compileError("fused elementwise input does not broadcast to its output shape");
             }
+        }
+
+        fn validateElementwiseProgramTypes(
+            comptime program: fusion.Program,
+            comptime inputs: anytype,
+            comptime output_dtype: @import("../storage/dtype.zig").Dtype,
+        ) void {
+            if (program.instructions.len == 0) @compileError("fused elementwise program must contain an instruction");
             for (program.instructions, 0..) |instruction, instruction_index| {
                 var operand_dtypes: [instruction.operation.arity()]@import("../storage/dtype.zig").Dtype = undefined;
                 for (instruction.args[0..instruction.operation.arity()], 0..) |reference, operand_index| {
@@ -684,18 +713,6 @@ pub fn FinalValidation(comptime capacity: Graph.Capacity) type {
                 .accumulator => @compileError("map expressions cannot refer to accumulators"),
             };
             if (dtype != output_dtype) @compileError("composed expression result dtype does not match its output");
-        }
-
-        fn programUsesInput(comptime program: fusion.Program, comptime input_index: usize) bool {
-            for (program.instructions) |instruction| {
-                for (instruction.args[0..instruction.operation.arity()]) |reference| {
-                    switch (reference) {
-                        .input => |index| if (index == input_index) return true,
-                        .instruction, .accumulator => {},
-                    }
-                }
-            }
-            return false;
         }
     };
 }

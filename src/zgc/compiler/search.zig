@@ -528,13 +528,38 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
             return candidate;
         }
 
-        const Representation = struct {
+        const Choice = union(enum) {
+            layout: struct { source: *const Analysis.LayoutSelection(capacity), region: usize, destination: usize },
+            reduction: struct { source: *const Analysis.FusionSelection(capacity.max_nodes), region: usize, destination: usize },
+            map: struct { source: *const Analysis.FusionSelection(capacity.max_nodes), region: usize, destination: usize },
+            remap: struct { source: *const Analysis.RemapSelection(capacity.max_nodes), region: usize, destination: usize },
+            contraction: struct { node: usize, strategy: Contraction.Plan.Strategy },
+        };
+
+        const ChoiceNode = struct { value: Choice, previous: ?*const @This() };
+
+        const Materialized = struct {
             fusion_regions: Analysis.FusionSelection(capacity.max_nodes) = .{},
             layout_regions: Analysis.LayoutSelection(capacity) = .{},
             remap_regions: Analysis.RemapSelection(capacity.max_nodes) = .{},
             contraction_strategies: [capacity.max_nodes]?Contraction.Plan.Strategy = @splat(null),
+        };
+
+        const Representation = struct {
+            choices: ?*const ChoiceNode = null,
+            fusion_region_count: usize = 0,
+            fusion_map_count: usize = 0,
+            layout_region_count: usize = 0,
+            remap_region_count: usize = 0,
             claimed_nodes: Set(capacity.max_nodes) = .{},
             claimed_tensors: Set(capacity.max_tensors) = .{},
+            claimed_contractions: Set(capacity.max_nodes) = .{},
+            contraction_strategy_mask: u16 = 0,
+            discovered_reduction: bool = false,
+            fusion_hash: u64 = 0,
+            layout_hash: u64 = 0,
+            remap_hash: u64 = 0,
+            contraction_hash: u64 = 0,
             selected_nodes: usize = 0,
             selected_tensors: usize = 0,
             selected_regions: usize = 0,
@@ -542,26 +567,20 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
             local_cost: Analysis.LocalCost.Estimate = .{},
 
             fn fusionRegime(representation: *const @This()) Analysis.FusionRegime {
-                if (representation.fusion_regions.map_count != 0) return .discovered;
-                for (representation.fusion_regions.reduction_storage[0..representation.fusion_regions.region_count]) |maybe_group| {
-                    const group = maybe_group.?;
-                    if (group.reduction_count > 1) return .discovered;
-                    var folded = group.nodes.iterator();
-                    if (folded.next() != null) return .discovered;
-                }
-                return if (representation.fusion_regions.region_count == 0) .unfused else .independent;
+                if (representation.fusion_map_count != 0 or representation.discovered_reduction) return .discovered;
+                return if (representation.fusion_region_count == 0) .unfused else .independent;
             }
 
             fn remapRegime(representation: *const @This()) Analysis.RemapRegime {
-                return if (representation.remap_regions.region_count != 0) .composed else .direct;
+                return if (representation.remap_region_count != 0) .composed else .direct;
             }
 
-            fn layoutRegime(representation: *const @This(), comptime candidates: LayoutCandidates) Analysis.LayoutRegime {
-                if (representation.layout_regions.region_count == 0) return .canonical;
+            fn layoutRegime(representation: *const @This(), comptime candidates: LayoutCandidates, comptime selection: Analysis.LayoutSelection(capacity)) Analysis.LayoutRegime {
+                if (representation.layout_region_count == 0) return .canonical;
                 for (1..candidates.count) |index| {
                     const candidate = candidates.values[index].?;
                     var equal = true;
-                    for (representation.layout_regions.results, candidate.regions.results) |lhs, rhs| {
+                    for (selection.results, candidate.regions.results) |lhs, rhs| {
                         if (!std.meta.eql(lhs, rhs)) {
                             equal = false;
                             break;
@@ -572,6 +591,69 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
                 return .mixed;
             }
         };
+
+        fn appendChoice(candidate: *Representation, choice: Choice) void {
+            const link: ChoiceNode = .{ .value = choice, .previous = candidate.choices };
+            candidate.choices = &link;
+        }
+
+        fn hashWord(seed: u64, value: usize) u64 {
+            return (seed ^ @as(u64, @intCast(value))) *% 1099511628211;
+        }
+
+        fn assignmentHash(kind: u64, destination: usize, id: usize) u64 {
+            return hashWord(hashWord(hashWord(14695981039346656037, kind), destination), id);
+        }
+
+        fn layoutResultHash(id: usize, result: Analysis.LayoutResult(capacity.max_rank)) u64 {
+            var hash = assignmentHash(3, id, result.layout.offset);
+            for (result.layout.strides) |stride| {
+                hash = hashWord(hash, @bitCast(stride));
+            }
+            return hash;
+        }
+
+        pub fn materialize(representation: *const Representation) Materialized {
+            var result: Materialized = .{};
+            var cursor = representation.choices;
+            while (cursor) |link| : (cursor = link.previous) {
+                switch (link.value) {
+                    .layout => |choice| {
+                        const group = choice.source.groups[choice.region].?;
+                        result.layout_regions.groups[choice.destination] = group;
+                        var members = group.tensors.iterator();
+                        while (members.next()) |tensor_id| {
+                            result.layout_regions.results[tensor_id] = choice.source.results[tensor_id];
+                            result.layout_regions.tensor_region[tensor_id] = choice.destination;
+                        }
+                    },
+                    .reduction => |choice| {
+                        const group = choice.source.reduction_storage[choice.region].?;
+                        result.fusion_regions.reduction_storage[choice.destination] = group;
+                        var members = group.members.iterator();
+                        while (members.next()) |node_id| result.fusion_regions.node_region[node_id] = .{ .reduction = choice.destination };
+                    },
+                    .map => |choice| {
+                        const group = choice.source.map_storage[choice.region].?;
+                        result.fusion_regions.map_storage[choice.destination] = group;
+                        var members = group.nodes.iterator();
+                        while (members.next()) |node_id| result.fusion_regions.node_region[node_id] = .{ .map = choice.destination };
+                    },
+                    .remap => |choice| {
+                        const group = choice.source.groups[choice.region].?;
+                        result.remap_regions.groups[choice.destination] = group;
+                        var members = group.nodes.iterator();
+                        while (members.next()) |node_id| result.remap_regions.node_region[node_id] = choice.destination;
+                    },
+                    .contraction => |choice| result.contraction_strategies[choice.node] = choice.strategy,
+                }
+            }
+            result.fusion_regions.region_count = representation.fusion_region_count;
+            result.fusion_regions.map_count = representation.fusion_map_count;
+            result.layout_regions.region_count = representation.layout_region_count;
+            result.remap_regions.region_count = representation.remap_region_count;
+            return result;
+        }
 
         const RepresentationSet = struct {
             values: [max_representation_candidates]?*const Representation = @splat(null),
@@ -760,18 +842,19 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
                 if (result.generated_count >= options.max_executables) break;
                 // The compatible anchor goes first, then locally ranked alternatives.
                 const representation = representations.values[representation_index].?;
-                if (masked_fusion_required and !respectsMaskedFusion(SemanticValidated.graph, semantic_analysis, representation.fusion_regions)) continue;
+                const selections = materialize(representation);
+                if (masked_fusion_required and !respectsMaskedFusion(SemanticValidated.graph, semantic_analysis, selections.fusion_regions)) continue;
                 const fusion_regime = representation.fusionRegime();
-                const layout_regime = representation.layoutRegime(layout_candidates);
+                const layout_regime = representation.layoutRegime(layout_candidates, selections.layout_regions);
                 const remap_regime = representation.remapRegime();
                 Trace.begin(.search_layout);
-                const layout_graph = if (representation.layout_regions.region_count == 0)
+                const layout_graph = if (selections.layout_regions.region_count == 0)
                     SemanticValidated.graph
                 else
-                    Analysis.LayoutAnalysis(capacity).applySelection(SemanticValidated.graph, representation.layout_regions);
+                    Analysis.LayoutAnalysis(capacity).applySelection(SemanticValidated.graph, selections.layout_regions);
                 Trace.end(.search_layout, .{ .representation = representation_index, .nodes = layout_graph.node_ct });
                 Trace.begin(.search_validation);
-                const LayoutValidated = if (representation.layout_regions.region_count == 0)
+                const LayoutValidated = if (selections.layout_regions.region_count == 0)
                     SemanticValidated
                 else
                     validation.Validation(capacity).validate(layout_graph);
@@ -779,10 +862,10 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
                 Trace.begin(.search_lowering);
                 const base_executable = Planning.Lowering(capacity).lower(
                     LayoutValidated.graph,
-                    semantic_analysis.dependencies.topological_order,
-                    representation.fusion_regions,
-                    representation.remap_regions,
-                    representation.contraction_strategies,
+                    &semantic_analysis,
+                    selections.fusion_regions,
+                    selections.remap_regions,
+                    selections.contraction_strategies,
                 );
                 Trace.end(.search_lowering, .{ .representation = representation_index, .nodes = base_executable.node_ct });
                 Trace.begin(.candidate_validation);
@@ -886,7 +969,7 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
             };
             const producer = graph.nodes[producer_id].?;
             if (producer.op != .compute or producer.op.compute != .where) return null;
-            inline for (1..3) |branch| {
+            for (1..3) |branch| {
                 const branch_id = graph.input_refs[producer.input_start + branch].?;
                 switch (graph.tensors[branch_id].?.origin) {
                     .literal => |literal| if (literal.bits == 0) return producer_id,
@@ -939,27 +1022,27 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
             // analyses and prevents a collection of small partial choices
             // from displacing a useful whole-program composition.
             var anchor: Representation = .{};
-            inline for (1..layout_candidates.count) |candidate_index| {
-                const selection = layout_candidates.values[candidate_index].?.regions;
-                inline for (0..selection.region_count) |region_id| {
+            for (1..layout_candidates.count) |candidate_index| {
+                const selection = &layout_candidates.values[candidate_index].?.regions;
+                for (0..selection.region_count) |region_id| {
                     _ = claimLayoutRegion(&anchor, selection, region_id);
                 }
             }
-            inline for (1..fusion_candidates.count) |candidate_index| {
-                const selection = fusion_candidates.values[candidate_index].?.regions;
-                inline for (0..selection.region_count) |region_id| {
+            for (1..fusion_candidates.count) |candidate_index| {
+                const selection = &fusion_candidates.values[candidate_index].?.regions;
+                for (0..selection.region_count) |region_id| {
                     if (hasReductionRegion(selection, region_id)) {
-                        _ = claimFusionRegion(semantic_graph, &anchor, selection, .{ .reduction = region_id });
+                        _ = claimFusionRegion(&anchor, selection, .{ .reduction = region_id });
                     }
                 }
-                inline for (0..selection.map_count) |map_id| {
-                    _ = claimFusionRegion(semantic_graph, &anchor, selection, .{ .map = map_id });
+                for (0..selection.map_count) |map_id| {
+                    _ = claimFusionRegion(&anchor, selection, .{ .map = map_id });
                 }
             }
-            inline for (1..remap_candidates.count) |candidate_index| {
-                const selection = remap_candidates.values[candidate_index].?.regions;
-                inline for (0..selection.region_count) |region_id| {
-                    _ = claimRemapRegion(semantic_graph, &anchor, selection, region_id);
+            for (1..remap_candidates.count) |candidate_index| {
+                const selection = &remap_candidates.values[candidate_index].?.regions;
+                for (0..selection.region_count) |region_id| {
+                    _ = claimRemapRegion(&anchor, selection, region_id);
                 }
             }
             if (anchor.selected_regions != 0) {
@@ -967,39 +1050,39 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
                 representations.protected_count = representations.count;
             }
 
-            inline for (1..layout_candidates.count) |candidate_index| {
-                const selection = layout_candidates.values[candidate_index].?.regions;
-                inline for (0..selection.region_count) |region_id| {
+            for (1..layout_candidates.count) |candidate_index| {
+                const selection = &layout_candidates.values[candidate_index].?.regions;
+                for (0..selection.region_count) |region_id| {
                     if (representations.attempts >= representations.attempt_limit) return representations;
                     branchLayout(&representations, semantic_graph, selection, region_id);
                     if (representations.attempts >= representations.attempt_limit) return representations;
                 }
             }
 
-            inline for (0..contraction_candidates.count) |candidate_index| {
+            for (0..contraction_candidates.count) |candidate_index| {
                 if (representations.attempts >= representations.attempt_limit) return representations;
                 branchContraction(&representations, semantic_graph, contraction_candidates.values[candidate_index].?);
                 if (representations.attempts >= representations.attempt_limit) return representations;
             }
 
-            inline for (1..fusion_candidates.count) |candidate_index| {
-                const selection = fusion_candidates.values[candidate_index].?.regions;
-                inline for (0..selection.region_count) |region_id| {
+            for (1..fusion_candidates.count) |candidate_index| {
+                const selection = &fusion_candidates.values[candidate_index].?.regions;
+                for (0..selection.region_count) |region_id| {
                     if (!hasReductionRegion(selection, region_id)) continue;
                     if (representations.attempts >= representations.attempt_limit) return representations;
                     branchReduction(&representations, semantic_graph, selection, region_id);
                     if (representations.attempts >= representations.attempt_limit) return representations;
                 }
-                inline for (0..selection.map_count) |map_id| {
+                for (0..selection.map_count) |map_id| {
                     if (representations.attempts >= representations.attempt_limit) return representations;
                     branchMap(&representations, semantic_graph, selection, map_id);
                     if (representations.attempts >= representations.attempt_limit) return representations;
                 }
             }
 
-            inline for (1..remap_candidates.count) |candidate_index| {
-                const selection = remap_candidates.values[candidate_index].?.regions;
-                inline for (0..selection.region_count) |region_id| {
+            for (1..remap_candidates.count) |candidate_index| {
+                const selection = &remap_candidates.values[candidate_index].?.regions;
+                for (0..selection.region_count) |region_id| {
                     if (representations.attempts >= representations.attempt_limit) return representations;
                     branchRemap(&representations, semantic_graph, selection, region_id);
                     if (representations.attempts >= representations.attempt_limit) return representations;
@@ -1011,21 +1094,24 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
         fn branchContraction(
             representations: *RepresentationSet,
             comptime semantic_graph: Graph.Graph(capacity, @import("../operations/semantic.zig").Op),
-            comptime policy: Analysis.ContractionPolicy,
+            policy: Analysis.ContractionPolicy,
         ) void {
             const existing = representations.*;
             for (existing.values[0..existing.count]) |value| {
                 if (!representations.tryBranch()) return;
                 const existing_candidate = value.?;
-                if (existing_candidate.contraction_strategies[policy.node] != null) continue;
+                if (existing_candidate.claimed_contractions.isSet(policy.node)) continue;
                 const node = semantic_graph.nodes[policy.node].?;
-                const lhs = selectedTensor(semantic_graph, &existing_candidate.layout_regions, semantic_graph.input_refs[node.input_start].?);
-                const rhs = selectedTensor(semantic_graph, &existing_candidate.layout_regions, semantic_graph.input_refs[node.input_start + 1].?);
-                const output = selectedTensor(semantic_graph, &existing_candidate.layout_regions, node.result);
+                const lhs = selectedTensor(semantic_graph, existing_candidate, semantic_graph.input_refs[node.input_start].?);
+                const rhs = selectedTensor(semantic_graph, existing_candidate, semantic_graph.input_refs[node.input_start + 1].?);
+                const output = selectedTensor(semantic_graph, existing_candidate, node.result);
                 if (!Contraction.supportsStrategy(lhs, rhs, output, policy.strategy)) continue;
                 if (Contraction.selectStrategy(capacity, lhs, rhs, output) == policy.strategy) continue;
                 var candidate = existing_candidate.*;
-                candidate.contraction_strategies[policy.node] = policy.strategy;
+                appendChoice(&candidate, .{ .contraction = .{ .node = policy.node, .strategy = policy.strategy } });
+                candidate.claimed_contractions.set(policy.node);
+                candidate.contraction_strategy_mask |= @as(u16, 1) << @as(u4, @intCast(@as(usize, 4) + @backingInt(policy.strategy)));
+                candidate.contraction_hash ^= assignmentHash(5, policy.node, @backingInt(policy.strategy));
                 candidate.selected_policies += 1;
                 const estimateWork = @import("analysis/contraction.zig").estimateWork;
                 const default_strategy = Contraction.selectStrategy(capacity, lhs, rhs, output);
@@ -1036,17 +1122,29 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
         }
 
         /// Resolve only the descriptor needed for admission; do not materialize a graph.
-        fn selectedTensor(comptime graph: anytype, selection: *const Analysis.LayoutSelection(capacity), tensor_id: usize) @TypeOf(graph.tensors[0].?) {
+        fn selectedTensor(comptime graph: anytype, representation: *const Representation, tensor_id: usize) @TypeOf(graph.tensors[0].?) {
             var info = graph.tensors[tensor_id].?;
-            if (selection.results[tensor_id]) |result| info.layout = result.layout;
+            var cursor = representation.choices;
+            while (cursor) |link| : (cursor = link.previous) {
+                switch (link.value) {
+                    .layout => |choice| {
+                        const group = choice.source.groups[choice.region].?;
+                        if (group.tensors.isSet(tensor_id)) {
+                            info.layout = choice.source.results[tensor_id].?.layout;
+                            break;
+                        }
+                    },
+                    else => {},
+                }
+            }
             return info;
         }
 
         fn branchLayout(
             representations: *RepresentationSet,
             comptime semantic_graph: anytype,
-            comptime source: Analysis.LayoutSelection(capacity),
-            comptime source_region: usize,
+            source: *const Analysis.LayoutSelection(capacity),
+            source_region: usize,
         ) void {
             const existing = representations.*;
             var index: usize = 0;
@@ -1063,8 +1161,8 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
         fn branchReduction(
             representations: *RepresentationSet,
             comptime semantic_graph: anytype,
-            comptime source: Analysis.FusionSelection(capacity.max_nodes),
-            comptime source_region: usize,
+            source: *const Analysis.FusionSelection(capacity.max_nodes),
+            source_region: usize,
         ) void {
             const existing = representations.*;
             var index: usize = 0;
@@ -1073,7 +1171,7 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
                 const mask = fusionMembers(source, .{ .reduction = source_region }) orelse continue;
                 if (existing.values[index].?.claimed_nodes.intersects(&mask)) continue;
                 var candidate = existing.values[index].?.*;
-                if (!claimFusionRegion(semantic_graph, &candidate, source, .{ .reduction = source_region })) continue;
+                if (!claimFusionRegion(&candidate, source, .{ .reduction = source_region })) continue;
                 representations.insert(semantic_graph, &candidate);
             }
         }
@@ -1081,8 +1179,8 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
         fn branchMap(
             representations: *RepresentationSet,
             comptime semantic_graph: anytype,
-            comptime source: Analysis.FusionSelection(capacity.max_nodes),
-            comptime source_region: usize,
+            source: *const Analysis.FusionSelection(capacity.max_nodes),
+            source_region: usize,
         ) void {
             const existing = representations.*;
             var index: usize = 0;
@@ -1091,7 +1189,7 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
                 const mask = fusionMembers(source, .{ .map = source_region }) orelse continue;
                 if (existing.values[index].?.claimed_nodes.intersects(&mask)) continue;
                 var candidate = existing.values[index].?.*;
-                if (!claimFusionRegion(semantic_graph, &candidate, source, .{ .map = source_region })) continue;
+                if (!claimFusionRegion(&candidate, source, .{ .map = source_region })) continue;
                 representations.insert(semantic_graph, &candidate);
             }
         }
@@ -1099,8 +1197,8 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
         fn branchRemap(
             representations: *RepresentationSet,
             comptime semantic_graph: anytype,
-            comptime source: Analysis.RemapSelection(capacity.max_nodes),
-            comptime source_region: usize,
+            source: *const Analysis.RemapSelection(capacity.max_nodes),
+            source_region: usize,
         ) void {
             const existing = representations.*;
             var index: usize = 0;
@@ -1109,18 +1207,16 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
                 const group = source.groups[source_region] orelse continue;
                 if (existing.values[index].?.claimed_nodes.intersects(&group.nodes)) continue;
                 var candidate = existing.values[index].?.*;
-                if (!claimRemapRegion(semantic_graph, &candidate, source, source_region)) continue;
+                if (!claimRemapRegion(&candidate, source, source_region)) continue;
                 representations.insert(semantic_graph, &candidate);
             }
         }
 
         fn claimFusionRegion(
-            comptime semantic_graph: anytype,
             candidate: *Representation,
-            comptime source: Analysis.FusionSelection(capacity.max_nodes),
-            comptime source_region: Analysis.FusionRegionRef,
+            source: *const Analysis.FusionSelection(capacity.max_nodes),
+            source_region: Analysis.FusionRegionRef,
         ) bool {
-            _ = semantic_graph;
             const nodes = fusionMembers(source, source_region) orelse return false;
             var first = nodes.iterator();
             if (first.next() == null or candidate.claimed_nodes.intersects(&nodes)) return false;
@@ -1133,27 +1229,29 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
                         if (!nodes.isSet(maybe_node_id orelse return false)) return false;
                     }
                     if (!nodes.containsAll(&group.nodes)) return false;
-                    const destination = candidate.fusion_regions.region_count;
-                    candidate.fusion_regions.reduction_storage[destination] = group;
-                    var members = nodes.iterator();
-                    while (members.next()) |node_id| candidate.fusion_regions.node_region[node_id] = .{ .reduction = destination };
-                    candidate.fusion_regions.region_count += 1;
+                    const destination = candidate.fusion_region_count;
+                    appendChoice(candidate, .{ .reduction = .{ .source = source, .region = region_id, .destination = destination } });
+                    candidate.fusion_region_count += 1;
+                    var folded = group.nodes.iterator();
+                    if (group.reduction_count > 1 or folded.next() != null) candidate.discovered_reduction = true;
                 },
                 .map => |region_id| {
                     const group = source.map_storage[region_id] orelse return false;
                     if (!nodes.isSet(group.root_node)) return false;
                     if (!nodes.eql(&group.nodes)) return false;
-                    const destination = candidate.fusion_regions.map_count;
-                    candidate.fusion_regions.map_storage[destination] = group;
-                    var members = nodes.iterator();
-                    while (members.next()) |node_id| candidate.fusion_regions.node_region[node_id] = .{ .map = destination };
-                    candidate.fusion_regions.map_count += 1;
+                    const destination = candidate.fusion_map_count;
+                    appendChoice(candidate, .{ .map = .{ .source = source, .region = region_id, .destination = destination } });
+                    candidate.fusion_map_count += 1;
                 },
             }
             var members = nodes.iterator();
             while (members.next()) |node_id| {
                 candidate.claimed_nodes.set(node_id);
                 candidate.selected_nodes += 1;
+                candidate.fusion_hash ^= switch (source_region) {
+                    .reduction => assignmentHash(1, candidate.fusion_region_count - 1, node_id),
+                    .map => assignmentHash(2, candidate.fusion_map_count - 1, node_id),
+                };
             }
             candidate.local_cost.traffic_saved_bytes += switch (source_region) {
                 .map => |id| source.map_storage[id].?.traffic_saved_bytes,
@@ -1165,12 +1263,12 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
 
         fn claimLayoutRegion(
             candidate: *Representation,
-            comptime source: Analysis.LayoutSelection(capacity),
-            comptime source_region: usize,
+            source: *const Analysis.LayoutSelection(capacity),
+            source_region: usize,
         ) bool {
             const group = source.groups[source_region] orelse return false;
             if (group.tensor_count == 0 or !group.tensors.isSet(group.anchor_tensor)) return false;
-            const destination = candidate.layout_regions.region_count;
+            const destination = candidate.layout_region_count;
             if (candidate.claimed_tensors.intersects(&group.tensors)) return false;
             var checks = group.tensors.iterator();
             while (checks.next()) |tensor_id| {
@@ -1178,100 +1276,113 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
                 if (result.tensor != tensor_id) return false;
             }
 
+            appendChoice(candidate, .{ .layout = .{ .source = source, .region = source_region, .destination = destination } });
             var members = group.tensors.iterator();
             while (members.next()) |tensor_id| {
-                const result = source.results[tensor_id] orelse return false;
-                if (result.tensor != tensor_id) return false;
-                if (candidate.layout_regions.results[tensor_id] != null) return false;
-                candidate.layout_regions.results[tensor_id] = result;
-                candidate.layout_regions.tensor_region[tensor_id] = destination;
+                candidate.layout_hash ^= layoutResultHash(tensor_id, source.results[tensor_id].?);
                 candidate.selected_tensors += 1;
             }
             candidate.claimed_tensors.include(&group.tensors);
-            candidate.layout_regions.groups[destination] = group;
-            candidate.layout_regions.region_count += 1;
+            candidate.layout_region_count += 1;
             candidate.selected_regions += 1;
             return true;
         }
 
         fn claimRemapRegion(
-            comptime semantic_graph: anytype,
             candidate: *Representation,
-            comptime source: Analysis.RemapSelection(capacity.max_nodes),
-            comptime source_region: usize,
+            source: *const Analysis.RemapSelection(capacity.max_nodes),
+            source_region: usize,
         ) bool {
-            _ = semantic_graph;
             const group = source.groups[source_region] orelse return false;
             const nodes = group.nodes;
             var first = nodes.iterator();
             if (first.next() == null or candidate.claimed_nodes.intersects(&nodes)) return false;
             if (!nodes.isSet(group.root_node)) return false;
             if (!nodes.eql(&group.nodes)) return false;
-            const destination = candidate.remap_regions.region_count;
-            candidate.remap_regions.groups[destination] = group;
+            const destination = candidate.remap_region_count;
+            appendChoice(candidate, .{ .remap = .{ .source = source, .region = source_region, .destination = destination } });
             var members = nodes.iterator();
             while (members.next()) |node_id| {
-                candidate.remap_regions.node_region[node_id] = destination;
                 candidate.claimed_nodes.set(node_id);
                 candidate.selected_nodes += 1;
+                candidate.remap_hash ^= assignmentHash(4, destination, node_id);
             }
             candidate.local_cost.traffic_saved_bytes += group.traffic_saved_bytes;
-            candidate.remap_regions.region_count += 1;
+            candidate.remap_region_count += 1;
             candidate.selected_regions += 1;
             return true;
         }
 
-        fn fusionMembers(comptime selection: Analysis.FusionSelection(capacity.max_nodes), region: Analysis.FusionRegionRef) ?Set(capacity.max_nodes) {
+        fn fusionMembers(selection: *const Analysis.FusionSelection(capacity.max_nodes), region: Analysis.FusionRegionRef) ?Set(capacity.max_nodes) {
             return switch (region) {
                 .map => |id| (selection.map_storage[id] orelse return null).nodes,
                 .reduction => |id| (selection.reduction_storage[id] orelse return null).members,
             };
         }
 
-        fn hasReductionRegion(comptime selection: Analysis.FusionSelection(capacity.max_nodes), comptime region_id: usize) bool {
+        fn hasReductionRegion(selection: *const Analysis.FusionSelection(capacity.max_nodes), region_id: usize) bool {
             const group = selection.reduction_storage[region_id] orelse return false;
             var members = group.members.iterator();
             return members.next() != null;
+        }
+
+        fn sameChoices(lhs: ?*const ChoiceNode, rhs: ?*const ChoiceNode) bool {
+            var left = lhs;
+            var right = rhs;
+            while (left != null and right != null) {
+                if (left == right) return true;
+                if (!std.meta.eql(left.?.value, right.?.value)) return false;
+                left = left.?.previous;
+                right = right.?.previous;
+            }
+            return left == null and right == null;
         }
 
         fn sameRepresentation(lhs: *const Representation, rhs: *const Representation) bool {
             if (lhs.selected_nodes != rhs.selected_nodes or
                 lhs.selected_tensors != rhs.selected_tensors or
                 lhs.selected_policies != rhs.selected_policies or
-                lhs.fusion_regions.region_count != rhs.fusion_regions.region_count or
-                lhs.fusion_regions.map_count != rhs.fusion_regions.map_count or
-                lhs.remap_regions.region_count != rhs.remap_regions.region_count) return false;
-            for (lhs.fusion_regions.node_region, rhs.fusion_regions.node_region) |left, right| {
-                if (!std.meta.eql(left, right)) return false;
+                lhs.fusion_region_count != rhs.fusion_region_count or
+                lhs.fusion_map_count != rhs.fusion_map_count or
+                lhs.remap_region_count != rhs.remap_region_count or
+                lhs.fusion_hash != rhs.fusion_hash or
+                lhs.layout_hash != rhs.layout_hash or
+                lhs.remap_hash != rhs.remap_hash or
+                lhs.contraction_hash != rhs.contraction_hash) return false;
+            if (sameChoices(lhs.choices, rhs.choices)) return true;
+            const left = materialize(lhs);
+            const right = materialize(rhs);
+            for (left.fusion_regions.node_region, right.fusion_regions.node_region) |a, b| {
+                if (!std.meta.eql(a, b)) return false;
             }
-            for (lhs.layout_regions.results, rhs.layout_regions.results) |left, right| {
-                if (!std.meta.eql(left, right)) return false;
+            for (left.layout_regions.results, right.layout_regions.results) |a, b| {
+                if (!std.meta.eql(a, b)) return false;
             }
-            for (lhs.remap_regions.node_region, rhs.remap_regions.node_region) |left, right| {
-                if (left != right) return false;
+            for (left.remap_regions.node_region, right.remap_regions.node_region) |a, b| {
+                if (a != b) return false;
             }
-            return std.mem.eql(?Contraction.Plan.Strategy, &lhs.contraction_strategies, &rhs.contraction_strategies);
+            return std.mem.eql(?Contraction.Plan.Strategy, &left.contraction_strategies, &right.contraction_strategies);
         }
 
         fn policyClass(candidate: *const Representation) u16 {
             var result: u16 = 0;
-            if (candidate.layout_regions.region_count != 0) result |= 1;
-            if (candidate.fusion_regions.region_count != 0) result |= 2;
-            if (candidate.fusion_regions.map_count != 0) result |= 4;
-            if (candidate.remap_regions.region_count != 0) result |= 8;
-            for (candidate.contraction_strategies) |maybe_strategy| {
-                const strategy = maybe_strategy orelse continue;
-                result |= @as(u16, 1) << @as(u4, @intCast(@as(usize, 4) + @backingInt(strategy)));
-            }
-            return result;
+            if (candidate.layout_region_count != 0) result |= 1;
+            if (candidate.fusion_region_count != 0) result |= 2;
+            if (candidate.fusion_map_count != 0) result |= 4;
+            if (candidate.remap_region_count != 0) result |= 8;
+            return result | candidate.contraction_strategy_mask;
         }
 
         fn sameBoundary(lhs: *const Representation, rhs: *const Representation) bool {
             if (!lhs.claimed_nodes.eql(&rhs.claimed_nodes)) return false;
-            for (lhs.layout_regions.results, rhs.layout_regions.results) |left, right| {
-                if (!std.meta.eql(left, right)) return false;
+            if (lhs.layout_hash != rhs.layout_hash or lhs.contraction_hash != rhs.contraction_hash) return false;
+            if (lhs.choices == rhs.choices) return true;
+            const left = materialize(lhs);
+            const right = materialize(rhs);
+            for (left.layout_regions.results, right.layout_regions.results) |a, b| {
+                if (!std.meta.eql(a, b)) return false;
             }
-            return std.mem.eql(?Contraction.Plan.Strategy, &lhs.contraction_strategies, &rhs.contraction_strategies);
+            return std.mem.eql(?Contraction.Plan.Strategy, &left.contraction_strategies, &right.contraction_strategies);
         }
 
         fn locallyBetter(lhs: *const Representation, rhs: *const Representation) bool {
@@ -1348,19 +1459,29 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
                     .view => continue,
                     .compute => |value| value,
                 };
-                result.arithmetic_work += invocationArithmetic(program, node, compute);
+                const expression_summary: ?Analysis.Cost.ExpressionSummary = switch (compute) {
+                    .direct => null,
+                    .kernel => |kernel| switch (kernel) {
+                        .map => |plan| if (plan.strategy == .segmented) switch (plan.region.body) {
+                            .expression_transfer => |expression| Analysis.Cost.summarize(expression, node.input_count),
+                            .expression, .transfer => null,
+                        } else null,
+                        else => null,
+                    },
+                };
+                result.arithmetic_work += invocationArithmetic(program, node, compute, expression_summary);
                 result.access_work += switch (compute) {
                     .direct => |semantic| if (semantic == .matmul)
                         contractionAccessWork(program, node, .scalar)
                     else
                         directAccessWork(program, node),
                     .kernel => |kernel| switch (kernel) {
-                        .map => |plan| mapAccessWork(program, node, plan),
+                        .map => |plan| mapAccessWork(program, node, plan, expression_summary),
                         .reduction => |plan| reductionAccessWork(program, node, plan),
                         .contraction => |plan| contractionAccessWork(program, node, plan.strategy),
                     },
                 };
-                result.register_pressure_work += registerPressureForNode(program, node, compute);
+                result.register_pressure_work += registerPressureForNode(program, node, compute, expression_summary);
                 result.code_size_units += codeSizeForNode(compute);
                 for (0..node.input_count) |input_index| {
                     const tensor_id = program.input_refs[node.input_start + input_index].?;
@@ -1391,7 +1512,7 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
             return work;
         }
 
-        fn mapAccessWork(comptime program: Program, comptime node: Program.Invocation, comptime plan: Execution.MapPlan) u128 {
+        fn mapAccessWork(comptime program: Program, comptime node: Program.Invocation, comptime plan: Execution.MapPlan, comptime summary: ?Analysis.Cost.ExpressionSummary) u128 {
             return switch (plan.strategy) {
                 .traversal => |traversal| blk: {
                     const shape = plan.region.domain.shape;
@@ -1410,7 +1531,7 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
                     var work: u128 = segmented.segments.len * 4;
                     for (segmented.segments) |segment| {
                         const width = switch (plan.region.body) {
-                            .expression_transfer => |expression| if (expressionSegmentVectorizes(program, node, expression, segment, segmented.vector_width))
+                            .expression_transfer => if (expressionSegmentVectorizes(program, node, summary.?, segment, segmented.vector_width))
                                 segmented.vector_width
                             else
                                 1,
@@ -1493,7 +1614,7 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
             return if (stride == 0 or stride == 1) 1 else 3;
         }
 
-        fn registerPressureForNode(comptime program: Program, comptime node: Program.Invocation, comptime compute: Execution.ExecutableCompute) u128 {
+        fn registerPressureForNode(comptime program: Program, comptime node: Program.Invocation, comptime compute: Execution.ExecutableCompute, comptime summary: ?Analysis.Cost.ExpressionSummary) u128 {
             var work: u128 = 0;
             const kernel = switch (compute) {
                 .direct => return 0,
@@ -1505,7 +1626,7 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
                         .expression, .expression_transfer => |value| value,
                         .transfer => return 0,
                     };
-                    const expression_facts = Analysis.Cost.expressionFacts(expression);
+                    const expression_facts = if (summary) |value| value.facts else Analysis.Cost.expressionFacts(expression);
                     const demand = expression_facts.peak_live_values +
                         expression_facts.max_arity + @min(node.input_count, 3) + 1;
                     switch (plan.strategy) {
@@ -1516,7 +1637,7 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
                         },
                         .segmented => |segmented| {
                             for (segmented.segments) |segment| {
-                                const width = if (expressionSegmentVectorizes(program, node, expression, segment, segmented.vector_width))
+                                const width = if (expressionSegmentVectorizes(program, node, summary.?, segment, segmented.vector_width))
                                     segmented.vector_width
                                 else
                                     1;
@@ -1556,11 +1677,11 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
             return @as(u128, info.shape.elementCount()) * info.dtype.byteSize();
         }
 
-        fn invocationArithmetic(comptime program: Program, comptime node: Program.Invocation, comptime compute: Execution.ExecutableCompute) u128 {
+        fn invocationArithmetic(comptime program: Program, comptime node: Program.Invocation, comptime compute: Execution.ExecutableCompute, comptime summary: ?Analysis.Cost.ExpressionSummary) u128 {
             return switch (compute) {
                 .direct => |semantic| directWork(program, node, semantic),
                 .kernel => |kernel| switch (kernel) {
-                    .map => |plan| mapWork(program, node, plan),
+                    .map => |plan| mapWork(program, node, plan, summary),
                     .reduction => |plan| reductionWork(plan),
                     .contraction => |plan| contractionWork(program, node, plan.strategy),
                 },
@@ -1592,6 +1713,7 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
             comptime program: Program,
             comptime node: Program.Invocation,
             comptime plan: Execution.MapPlan,
+            comptime summary: ?Analysis.Cost.ExpressionSummary,
         ) u128 {
             return switch (plan.strategy) {
                 .traversal => |traversal| switch (plan.region.body) {
@@ -1616,15 +1738,15 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
                                 else
                                     @as(u128, elements) * @max(segment.rank, 1);
                             },
-                            .expression_transfer => |expression| {
+                            .expression_transfer => {
                                 const steps = expressionSegmentSteps(
                                     program,
                                     node,
-                                    expression,
+                                    summary.?,
                                     segment,
                                     segmented.vector_width,
                                 );
-                                work += steps * expressionWork(expression) +
+                                work += steps * summary.?.operation_work +
                                     steps * @max(segment.rank, 1);
                             },
                             .expression => unreachable,
@@ -1688,10 +1810,10 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
             const output = program.tensors[output_id].?;
             if (!directElementwiseVectorizes(program, node, output)) {
                 const indexing = @as(u128, elements) * @max(output.shape.rank, 1) * (node.input_count + 1);
-                return indexing + @as(u128, elements) * operationWork(operation);
+                return indexing + @as(u128, elements) * Analysis.Cost.operationWork(operation);
             }
             const width = std.simd.suggestVectorLength(output.dtype.Scalar()) orelse 1;
-            return vectorSteps(elements, width) * operationWork(operation);
+            return vectorSteps(elements, width) * Analysis.Cost.operationWork(operation);
         }
 
         fn directReductionWork(
@@ -1722,12 +1844,12 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
         fn expressionSegmentSteps(
             comptime program: Program,
             comptime node: Program.Invocation,
-            comptime expression: anytype,
+            comptime summary: Analysis.Cost.ExpressionSummary,
             comptime segment: Execution.MapPlan.SegmentedPlan.Segment,
             comptime vector_width: usize,
         ) u128 {
             const elements = segment.elementCount();
-            if (!expressionSegmentVectorizes(program, node, expression, segment, vector_width)) return elements;
+            if (!expressionSegmentVectorizes(program, node, summary, segment, vector_width)) return elements;
             const extent = segment.extents[segment.rank - 1];
             return (elements / extent) * vectorSteps(extent, vector_width);
         }
@@ -1735,7 +1857,7 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
         fn expressionSegmentVectorizes(
             comptime program: Program,
             comptime node: Program.Invocation,
-            comptime expression: anytype,
+            comptime summary: Analysis.Cost.ExpressionSummary,
             comptime segment: Execution.MapPlan.SegmentedPlan.Segment,
             comptime vector_width: usize,
         ) bool {
@@ -1755,7 +1877,7 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
                 if (@mod(stride, @as(isize, @intCast(expression_extent))) != 0) return false;
             }
             for (0..node.input_count) |input_index| {
-                if (!expressionUsesInput(expression, input_index)) continue;
+                if (!summary.usesInput(input_index)) continue;
                 const tensor_id = program.input_refs[node.input_start + input_index].?;
                 const input = program.tensors[tensor_id].?;
                 if (input.shape.rank > segment.expression_rank) return false;
@@ -1774,30 +1896,10 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
             return true;
         }
 
-        fn expressionUsesInput(comptime expression: anytype, comptime input_index: usize) bool {
-            for (expression.instructions) |instruction| {
-                for (instruction.args[0..instruction.operation.arity()]) |reference| {
-                    switch (reference) {
-                        .input => |index| if (index == input_index) return true,
-                        .instruction, .accumulator => {},
-                    }
-                }
-            }
-            return false;
-        }
-
         fn expressionWork(comptime expression: anytype) u128 {
             var work: u128 = 0;
-            for (expression.instructions) |instruction| work += operationWork(instruction.operation);
+            for (expression.instructions) |instruction| work += Analysis.Cost.operationWork(instruction.operation);
             return @max(work, 1);
-        }
-
-        fn operationWork(comptime operation: Elementwise.Operation) u128 {
-            return switch (operation) {
-                .div, .reciprocal, .sqrt => 4,
-                .exp, .log => 8,
-                else => 1,
-            };
         }
 
         fn memoryTransferWork(comptime traffic: MemoryTraffic) u128 {
@@ -2075,6 +2177,7 @@ test "program representations compose independent regions and reject overlaps" {
     };
 
     const representations = ExecutableSearch(capacity).composeRepresentations(
+        Graph.Graph(capacity, @import("../operations/semantic.zig").Op).init(),
         fusion_candidates,
         comptime blk: {
             var candidates: Analysis.LayoutCandidates(capacity) = .{};
@@ -2083,6 +2186,7 @@ test "program representations compose independent regions and reject overlaps" {
             break :blk candidates;
         },
         remap_candidates,
+        .{},
     );
     try std.testing.expectEqual(@as(usize, 6), representations.count);
 
@@ -2090,12 +2194,13 @@ test "program representations compose independent regions and reject overlaps" {
     var found_map_and_remap = false;
     for (representations.values[0..representations.count]) |maybe_representation| {
         const representation = maybe_representation.?;
-        try std.testing.expect(!(representation.fusion_regions.node_region[0] != null and
-            representation.remap_regions.node_region[0] != null));
-        found_both_maps = found_both_maps or representation.fusion_regions.map_count == 2;
+        const selections = ExecutableSearch(capacity).materialize(representation);
+        try std.testing.expect(!(selections.fusion_regions.node_region[0] != null and
+            selections.remap_regions.node_region[0] != null));
+        found_both_maps = found_both_maps or selections.fusion_regions.map_count == 2;
         found_map_and_remap = found_map_and_remap or
-            (representation.fusion_regions.node_region[1] != null and
-                representation.remap_regions.node_region[0] != null);
+            (selections.fusion_regions.node_region[1] != null and
+                selections.remap_regions.node_region[0] != null);
     }
     try std.testing.expect(found_both_maps);
     try std.testing.expect(found_map_and_remap);
@@ -2141,9 +2246,11 @@ test "program representations compose independent layout regions" {
     };
 
     const representations = ExecutableSearch(capacity).composeRepresentations(
+        Graph.Graph(capacity, @import("../operations/semantic.zig").Op).init(),
         fusion_candidates,
         layout_candidates,
         remap_candidates,
+        .{},
     );
     try std.testing.expectEqual(@as(usize, 4), representations.count);
 
@@ -2152,15 +2259,16 @@ test "program representations compose independent layout regions" {
     var found_both = false;
     for (representations.values[0..representations.count]) |maybe_representation| {
         const representation = maybe_representation.?;
-        const first = representation.layout_regions.results[0] != null;
-        const second = representation.layout_regions.results[1] != null;
+        const selections = ExecutableSearch(capacity).materialize(representation);
+        const first = selections.layout_regions.results[0] != null;
+        const second = selections.layout_regions.results[1] != null;
         const expected_regime: Analysis.LayoutRegime = if (first and second)
             .propagated
         else if (first or second)
             .mixed
         else
             .canonical;
-        try std.testing.expectEqual(expected_regime, representation.layoutRegime(2));
+        try std.testing.expectEqual(expected_regime, representation.layoutRegime(layout_candidates, selections.layout_regions));
         found_first_only = found_first_only or first and !second;
         found_second_only = found_second_only or !first and second;
         found_both = found_both or first and second;

@@ -1,10 +1,45 @@
 const builtin = @import("builtin");
+const Elementwise = @import("../../operations/elementwise.zig");
 pub const Expression = @import("../optimization/fusion/expression.zig").Program;
 
 pub const ExpressionFacts = struct {
     peak_live_values: usize,
     max_arity: usize,
 };
+
+pub const ExpressionSummary = struct {
+    facts: ExpressionFacts,
+    operation_work: u128,
+    used_inputs: []const bool,
+
+    pub fn usesInput(comptime self: @This(), comptime index: usize) bool {
+        return self.used_inputs[index];
+    }
+};
+
+pub fn inputUsage(comptime expression: Expression, comptime input_count: usize) [input_count]bool {
+    var used: [input_count]bool = @splat(false);
+    for (expression.instructions) |instruction| {
+        for (instruction.args[0..instruction.operation.arity()]) |reference| {
+            if (reference == .input) {
+                if (reference.input >= input_count) @compileError("expression refers to an unknown input");
+                used[reference.input] = true;
+            }
+        }
+    }
+    return used;
+}
+
+/// Facts independent of the segment or traversal that executes an expression.
+pub fn summarize(comptime expression: Expression, comptime input_count: usize) ExpressionSummary {
+    const result = analyze(expression, input_count, true);
+    const frozen = result.used_inputs;
+    return .{
+        .facts = result.facts,
+        .operation_work = @max(result.operation_work, 1),
+        .used_inputs = &frozen,
+    };
+}
 
 /// Count simultaneously live expression results in the unrolled kernel body.
 /// Values with no instruction consumer are treated as live through the store.
@@ -13,22 +48,41 @@ pub fn peakLiveValues(comptime expression: Expression) usize {
 }
 
 pub fn expressionFacts(comptime expression: Expression) ExpressionFacts {
+    return analyze(expression, 0, false).facts;
+}
+
+fn AnalysisResult(comptime input_count: usize) type {
+    return struct {
+        facts: ExpressionFacts,
+        operation_work: u128,
+        used_inputs: [input_count]bool,
+    };
+}
+
+fn analyze(comptime expression: Expression, comptime input_count: usize, comptime include_inputs: bool) AnalysisResult(input_count) {
     const count = expression.instructions.len;
     var last_use: [count]usize = undefined;
     var has_consumer: [count]bool = @splat(false);
+    var used_inputs: [input_count]bool = @splat(false);
+    var operation_work: u128 = 0;
     var max_arity: usize = 0;
     for (0..count) |index| last_use[index] = index;
 
     for (expression.instructions, 0..) |instruction, user| {
         const arity = instruction.operation.arity();
         max_arity = @max(max_arity, arity);
+        if (include_inputs) operation_work += operationWork(instruction.operation);
         for (instruction.args[0..arity]) |reference| {
             switch (reference) {
+                .input => |index| if (include_inputs) {
+                    if (index >= input_count) @compileError("expression refers to an unknown input");
+                    used_inputs[index] = true;
+                },
                 .instruction => |producer| {
                     has_consumer[producer] = true;
                     last_use[producer] = @max(last_use[producer], user);
                 },
-                else => {},
+                .accumulator => {},
             }
         }
     }
@@ -45,7 +99,19 @@ pub fn expressionFacts(comptime expression: Expression) ExpressionFacts {
         peak = @max(peak, live);
         live -= ends[current];
     }
-    return .{ .peak_live_values = peak, .max_arity = max_arity };
+    return .{
+        .facts = .{ .peak_live_values = peak, .max_arity = max_arity },
+        .operation_work = operation_work,
+        .used_inputs = used_inputs,
+    };
+}
+
+pub fn operationWork(comptime operation: Elementwise.Operation) u128 {
+    return switch (operation) {
+        .div, .reciprocal, .sqrt => 4,
+        .exp, .log => 8,
+        else => 1,
+    };
 }
 
 /// Conservative architectural register budget. This is a cost threshold,
