@@ -6,6 +6,7 @@ test {
     _ = @import("lifetime_analysis.zig");
     _ = @import("memory_reuse.zig");
     _ = @import("compiler_traversal.zig");
+    _ = @import("coordinate_mapping.zig");
     _ = @import("program_construction.zig");
     _ = @import("fusion.zig");
     _ = @import("executable_search.zig");

@@ -1,4 +1,5 @@
 pub const semantic = @import("semantic.zig");
+pub const coordinates = @import("coordinates.zig");
 pub const fusion = @import("fusion.zig");
 pub const remap = @import("remap.zig");
 pub const layout = @import("layout.zig");
@@ -11,6 +12,10 @@ pub const SemanticAnalysis = semantic.SemanticAnalysis;
 pub const Consumer = semantic.Consumer;
 pub const DependencyGraph = semantic.DependencyGraph;
 pub const Facts = semantic.Facts;
+pub const CoordinateMapper = coordinates.Mapper;
+pub const CoordinateMapping = coordinates.Mapping;
+pub const CoordinateAnalysis = coordinates.Analysis;
+pub const CoordinateFacts = coordinates.Facts;
 
 pub const FusionAnalysis = fusion.FusionAnalysis;
 pub const FusionRegime = fusion.FusionRegime;

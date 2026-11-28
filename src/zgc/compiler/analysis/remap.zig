@@ -3,6 +3,7 @@ const std = @import("std");
 const Graph = @import("../../core/graph.zig");
 const Semantic = @import("../../operations/semantic.zig");
 const Tensor = @import("../../core/tensor.zig");
+const ShiftCoordinates = @import("../../operations/coordinates.zig");
 const semantic = @import("semantic.zig");
 const Facts = semantic.Facts;
 
@@ -43,7 +44,9 @@ pub fn RemapGroup(comptime node_count: usize) type {
         root_node: usize,
         traffic_saved_bytes: u128 = 0,
         nodes: Set(node_count) = .{},
+        mapping_ids: Set(node_count) = .{},
         node_count: usize = 0,
+        segment_count: usize = 0,
     };
 }
 
@@ -71,10 +74,11 @@ pub fn RemapAnalysis(comptime capacity: Graph.Capacity) type {
             while (topo_index > 0) {
                 topo_index -= 1;
                 const node_id = facts.dependencies.topological_order[topo_index];
-                if (!isRemapNode(graph, node_id) or hasComposableConsumer(graph, facts, node_id)) continue;
+                if (!isRemapNode(graph, facts, node_id) or hasComposableConsumer(graph, facts, node_id)) continue;
                 const region_id = selection.region_count;
                 var group: RemapGroup(capacity.max_nodes) = .{ .root_node = node_id };
                 includeNode(graph, facts, node_id, &group);
+                group.segment_count = segmentCount(graph, &facts, &group, graph.nodes[node_id].?.result);
                 var internal_nodes = group.nodes.iterator();
                 while (internal_nodes.next()) |included| {
                     if (included != group.root_node) group.traffic_saved_bytes += facts.tensor_bytes[graph.nodes[included].?.result] * 2;
@@ -97,6 +101,7 @@ pub fn RemapAnalysis(comptime capacity: Graph.Capacity) type {
             if (group.nodes.isSet(node_id)) return;
             group.nodes.set(node_id);
             group.node_count += 1;
+            if (facts.coordinates.node_mapping[node_id]) |mapping_id| group.mapping_ids.set(mapping_id);
             const node = graph.nodes[node_id].?;
             const absorbs_inputs = switch (node.op.compute) {
                 .concat => true,
@@ -111,8 +116,55 @@ pub fn RemapAnalysis(comptime capacity: Graph.Capacity) type {
                     .node => |id| id,
                     .source, .literal => continue,
                 };
-                if (isRemapNode(graph, producer_id)) includeNode(graph, facts, producer_id, group);
+                if (isRemapNode(graph, facts, producer_id)) includeNode(graph, facts, producer_id, group);
             }
+        }
+
+        fn segmentCount(comptime graph: SemanticGraph, comptime facts: *const GraphFacts, comptime group: *const RemapGroup(capacity.max_nodes), comptime tensor_id: usize) usize {
+            const producer_id = switch (graph.tensors[tensor_id].?.origin) {
+                .node => |id| id,
+                .source, .literal => return 1,
+            };
+            if (!group.nodes.isSet(producer_id)) return 1;
+            const node = graph.nodes[producer_id].?;
+            return switch (node.op.compute) {
+                .concat => blk: {
+                    var count: usize = 0;
+                    for (facts.coordinates.forNode(producer_id).?.cases) |case| {
+                        count += segmentCount(graph, facts, group, case.input);
+                    }
+                    break :blk count;
+                },
+                .shift => blk: {
+                    var count: usize = 1;
+                    for (facts.coordinates.forNode(producer_id).?.cases[0].coordinates) |axis| {
+                        count *= axis.shift.runs.len;
+                    }
+                    break :blk count;
+                },
+                .slice_loop => |attrs| blk: {
+                    const output = graph.tensors[node.result].?;
+                    var count: usize = 0;
+                    for (attrs.iterations) |iteration| {
+                        var iteration_count: usize = 1;
+                        var offset_axis: usize = 0;
+                        for (0..output.shape.rank) |axis| {
+                            if (axis == attrs.axis) continue;
+                            const boundary: Semantic.Op.Compute.ShiftAttrs.Boundary = switch (iteration.boundary) {
+                                .wrap => .wrap,
+                                .edge => .edge,
+                                .reflect => .reflect,
+                                .redirect => .constant,
+                            };
+                            iteration_count *= ShiftCoordinates.runs(output.shape.at(axis), iteration.offsets[offset_axis], boundary).count;
+                            offset_axis += 1;
+                        }
+                        count += iteration_count;
+                    }
+                    break :blk count;
+                },
+                else => unreachable,
+            };
         }
 
         fn hasComposableConsumer(comptime graph: SemanticGraph, comptime facts: GraphFacts, comptime node_id: usize) bool {
@@ -120,7 +172,7 @@ pub fn RemapAnalysis(comptime capacity: Graph.Capacity) type {
             if (facts.use_counts[tensor_id] != 1 or facts.is_output[tensor_id]) return false;
             for (facts.dependencies.consumersOf(tensor_id)) |edge| {
                 const consumer_id = edge.node;
-                if (!isRemapNode(graph, consumer_id)) continue;
+                if (!isRemapNode(graph, facts, consumer_id)) continue;
                 const consumer = graph.nodes[consumer_id].?;
                 switch (consumer.op.compute) {
                     .concat => {},
@@ -132,10 +184,11 @@ pub fn RemapAnalysis(comptime capacity: Graph.Capacity) type {
             return false;
         }
 
-        fn isRemapNode(comptime graph: SemanticGraph, comptime node_id: usize) bool {
+        fn isRemapNode(comptime graph: SemanticGraph, comptime facts: GraphFacts, comptime node_id: usize) bool {
             return switch (graph.nodes[node_id].?.op) {
                 .compute => |compute| switch (compute) {
-                    .shift, .slice_loop, .concat => true,
+                    .shift, .concat => facts.coordinates.node_mapping[node_id] != null,
+                    .slice_loop => true,
                     else => false,
                 },
                 .view => false,

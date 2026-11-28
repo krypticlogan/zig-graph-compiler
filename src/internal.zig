@@ -10,6 +10,7 @@ pub const scheduling = @import("zgc/compiler/scheduling.zig");
 pub const ready_queue = @import("zgc/compiler/ready_queue.zig");
 pub const Validation = @import("zgc/validation.zig");
 pub const Op = @import("zgc/operations/semantic.zig").Op;
+pub const Graph = @import("zgc/core/graph.zig");
 pub const Inspect = @import("zgc_inspect_impl");
 
 pub const node_set = @import("zgc/compiler/node_set.zig");

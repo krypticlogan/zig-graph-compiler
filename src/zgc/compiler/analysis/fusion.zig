@@ -4,6 +4,7 @@ const Reduction = @import("../../operations/reduction.zig");
 const Graph = @import("../../core/graph.zig");
 const Semantic = @import("../../operations/semantic.zig");
 const Facts = @import("semantic.zig").Facts;
+const Coordinates = @import("coordinates.zig");
 
 pub fn FusionAnalysis(comptime capacity: Graph.Capacity) type {
     return struct {
@@ -207,6 +208,7 @@ pub fn FusionAnalysis(comptime capacity: Graph.Capacity) type {
                         analysis,
                         result,
                         graph.input_refs[root.input_start + input_index].?,
+                        root.result,
                         &group,
                     );
                 }
@@ -247,8 +249,12 @@ pub fn FusionAnalysis(comptime capacity: Graph.Capacity) type {
             comptime analysis: GraphFacts,
             comptime selection: FusionSelection(capacity.max_nodes),
             comptime tensor_id: usize,
+            comptime consumer_tensor_id: usize,
             group: *MapGroup(capacity.max_nodes),
         ) void {
+            const consumer_shape = graph.tensors[consumer_tensor_id].?.shape;
+            const input_shape = graph.tensors[tensor_id].?.shape;
+            _ = Coordinates.Mapper(capacity).pointwiseInput(consumer_shape, input_shape, tensor_id) orelse return;
             if (analysis.use_counts[tensor_id] != 1 or analysis.is_output[tensor_id]) return;
             const producer_id = switch (graph.tensors[tensor_id].?.origin) {
                 .node => |id| id,
@@ -266,6 +272,7 @@ pub fn FusionAnalysis(comptime capacity: Graph.Capacity) type {
                     analysis,
                     selection,
                     graph.input_refs[producer.input_start + input_index].?,
+                    producer.result,
                     group,
                 );
             }

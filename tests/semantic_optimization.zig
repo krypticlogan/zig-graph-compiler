@@ -140,3 +140,29 @@ test "planner composes structural remaps and preserves optimized graph semantics
     try std.testing.expectEqual(@as(f32, 8), model.outputView(2).get(.{1}));
     try std.testing.expectEqualSlices(f32, &.{ -1, 5, 7, 9, 11, 13, 15, 17, 19, 21, 9, 9 }, model.outputView(3).contiguousSlice().?);
 }
+
+test "shared map producers remain materialized across remap consumers" {
+    const Executable = comptime blk: {
+        var builder = Definition.init();
+        const input = builder.sources(enum { input }).input(.input, .f32, &.{4});
+        const mapped = builder.relu(builder.neg(input));
+        const left = builder.shift(mapped, &.{1}, .wrap);
+        const right = builder.shift(mapped, &.{-1}, .wrap);
+        builder.output(builder.concat(&.{ left, right }, 0));
+        break :blk builder.finish().executable();
+    };
+    var mapped_tensor: ?usize = null;
+    for (Executable.semantic_graph.nodes[0..Executable.semantic_graph.node_ct]) |entry| {
+        const node = entry.?;
+        if (node.op == .compute and node.op.compute == .relu) mapped_tensor = node.result;
+    }
+    var materialized = false;
+    for (Executable.selected_executable_candidate.executable.output_refs[0..Executable.selected_executable_candidate.executable.output_ref_ct]) |entry| {
+        materialized = materialized or entry.? == mapped_tensor.?;
+    }
+    try std.testing.expect(materialized);
+    var runtime = Executable.Runtime.init();
+    try runtime.copyInput(.input, &.{ -1, 2, -3, 4 });
+    runtime.run();
+    try std.testing.expectEqualSlices(f32, &.{ 0, 1, 0, 3, 0, 3, 0, 1 }, runtime.outputView(0).contiguousSlice().?);
+}

@@ -166,7 +166,6 @@ test "contraction analysis choices lower to distinct specialized plans" {
         .{},
         .{},
         baseline_strategies,
-        .{},
     );
     const scalar = comptime internal.planning.Lowering(capacity).lower(
         Executable.semantic_graph,
@@ -174,7 +173,6 @@ test "contraction analysis choices lower to distinct specialized plans" {
         .{},
         .{},
         scalar_strategies,
-        .{},
     );
     try std.testing.expectEqual(.output_columns, baseline.nodes[0].?.op.compute.kernel.contraction.strategy);
     try std.testing.expectEqual(.scalar, scalar.nodes[0].?.op.compute.kernel.contraction.strategy);

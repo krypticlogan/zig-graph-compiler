@@ -1,6 +1,7 @@
 const std = @import("std");
 const Graph = @import("../../core/graph.zig");
 const Semantic = @import("../../operations/semantic.zig");
+const ShiftCoordinates = @import("../../operations/coordinates.zig");
 const Analysis = @import("../analysis/root.zig");
 const RegionAccess = @import("../optimization/regions/access.zig");
 const ExpressionBuilder = @import("expression.zig");
@@ -84,33 +85,53 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
     return struct {
         const FusionRegions = Analysis.FusionSelection(capacity.max_nodes);
         const RemapRegions = Analysis.RemapSelection(capacity.max_nodes);
+        const GraphFacts = *const Analysis.Facts(capacity);
+        pub const SinkSelection = [capacity.max_nodes]bool;
 
-        pub fn canSink(comptime graph: anytype, comptime group: anytype, comptime remap_regions: RemapRegions) bool {
+        pub fn selectSinks(comptime graph: anytype, comptime facts: GraphFacts, comptime fusion_regions: FusionRegions, comptime remap_regions: RemapRegions) SinkSelection {
+            var selected: SinkSelection = @splat(false);
+            for (fusion_regions.map_storage[0..fusion_regions.map_count]) |entry| {
+                const group = entry.?;
+                selected[group.root_node] = canSink(graph, facts, group, remap_regions);
+            }
+            return selected;
+        }
+
+        pub fn canSink(comptime graph: anytype, comptime facts: GraphFacts, comptime group: anytype, comptime remap_regions: RemapRegions) bool {
             const root_tensor = graph.nodes[group.root_node].?.result;
             const root = graph.tensors[root_tensor].?;
             if (root.storage_tensor != root_tensor or root.layout.offset != 0 or !isContiguous(root)) return false;
 
-            for (0..graph.output_ct) |output_index| {
-                const output_id = graph.outputs[output_index].?;
-                if (graph.tensors[output_id].?.storage_tensor == root_tensor) return false;
-            }
+            // A single-use chain prevents recomputation of a shared producer.
+            // Views may carry the value forward only when their logical access
+            // is represented by the same coordinate facts used by remaps.
+            var tensor_id = root_tensor;
+            for (0..graph.tensor_ct) |_| {
+                if (facts.is_output[tensor_id] or facts.use_counts[tensor_id] != 1) return false;
+                const consumer_id = facts.dependencies.consumersOf(tensor_id)[0].node;
+                if (group.nodes.isSet(consumer_id)) return false;
+                const consumer = graph.nodes[consumer_id].?;
+                if (consumer.op == .view) {
+                    if (facts.coordinates.forNode(consumer_id) == null or
+                        graph.tensors[consumer.result].?.storage_tensor != root_tensor) return false;
+                    tensor_id = consumer.result;
+                    continue;
+                }
 
-            var reaches_remap = false;
-            for (0..graph.node_ct) |node_id| {
-                if (group.nodes.isSet(node_id)) continue;
-                const node = graph.nodes[node_id].?;
-                switch (node.op) {
-                    .view => continue,
-                    .compute => {},
-                }
-                for (0..node.input_count) |input_index| {
-                    const input_id = graph.input_refs[node.input_start + input_index].?;
-                    if (graph.tensors[input_id].?.storage_tensor != root_tensor) continue;
-                    if (remap_regions.node_region[node_id] == null) return false;
-                    reaches_remap = true;
-                }
+                const region_id = remap_regions.node_region[consumer_id] orelse return false;
+                const sink_node = remap_regions.groups[region_id].?.root_node;
+                if (facts.coordinates.forNode(consumer_id) == null and consumer.op.compute != .slice_loop) return false;
+                if (facts.dependencies.topological_rank[group.root_node] >= facts.dependencies.topological_rank[consumer_id] or
+                    facts.dependencies.topological_rank[consumer_id] > facts.dependencies.topological_rank[sink_node]) return false;
+                const sink = graph.nodes[sink_node].?.result;
+                const destination = graph.tensors[sink].?;
+                // A moved store needs exclusive destination storage, no source
+                // alias, and the region's established write order.
+                return destination.storage_tensor == sink and
+                    destination.storage_tensor != root_tensor and
+                    destination.layout.offset == 0 and isContiguous(destination);
             }
-            return reaches_remap;
+            return false;
         }
 
         pub fn planMap(comptime graph: anytype, comptime group: anytype) type {
@@ -143,22 +164,24 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
 
         pub fn planRemap(
             comptime graph: anytype,
+            comptime facts: GraphFacts,
             comptime group: anytype,
             comptime fusion_regions: FusionRegions,
-            comptime remap_regions: RemapRegions,
+            comptime sinks: SinkSelection,
         ) type {
             const root = graph.nodes[group.root_node].?;
             if (root.op.compute == .slice_loop and canUseLoopPlan(graph, root)) {
-                return PlannedLoopRemap(graph, group, root, fusion_regions, remap_regions);
+                return PlannedLoopRemap(graph, group, root, fusion_regions, sinks);
             }
-            const segment_count = countRemapSegments(graph, group, root.result);
+            const segment_count = group.segment_count;
             const built = comptime buildRemap(
                 graph,
+                facts,
                 group,
                 root.result,
                 segment_count,
                 fusion_regions,
-                remap_regions,
+                sinks,
             );
             if (comptime inferLoopFromSegments(graph, root, built)) |loop| {
                 return PlannedInferredLoopRemap(graph, root, built, loop);
@@ -434,11 +457,11 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
             comptime group: anytype,
             comptime root: anytype,
             comptime fusion_regions: FusionRegions,
-            comptime remap_regions: RemapRegions,
+            comptime sinks: SinkSelection,
         ) type {
             _ = group;
             const attrs = root.op.compute.slice_loop;
-            const built = comptime buildLoopRemap(graph, root, fusion_regions, remap_regions);
+            const built = comptime buildLoopRemap(graph, root, fusion_regions, sinks);
             return struct {
                 pub const input_ids = built.inputs[0..built.input_count].*;
                 pub const output_ids = [1]usize{root.result};
@@ -489,12 +512,12 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
             comptime graph: anytype,
             comptime root: anytype,
             comptime fusion_regions: FusionRegions,
-            comptime remap_regions: RemapRegions,
+            comptime sinks: SinkSelection,
         ) LoopBuildResult(graph, root.op.compute.slice_loop.iterations.len) {
             const attrs = root.op.compute.slice_loop;
             const input_id = graph.input_refs[root.input_start].?;
             var built: LoopBuildResult(graph, attrs.iterations.len) = .{};
-            if (sunkMapGroupForTensor(graph, input_id, fusion_regions, remap_regions)) |map_group| {
+            if (sunkMapGroupForTensor(graph, input_id, fusion_regions, sinks)) |map_group| {
                 built.value = ExpressionBuilder.buildValue(graph, map_group.nodes, input_id, &built);
             } else {
                 built.value = ExpressionBuilder.addInput(input_id, &built);
@@ -589,11 +612,12 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
 
         fn buildRemap(
             comptime graph: anytype,
+            comptime facts: GraphFacts,
             comptime group: anytype,
             comptime root_tensor: usize,
             comptime segment_count: usize,
             comptime fusion_regions: FusionRegions,
-            comptime remap_regions: RemapRegions,
+            comptime sinks: SinkSelection,
         ) RemapBuildResult(graph, segment_count) {
             var built: RemapBuildResult(graph, segment_count) = .{};
             const output = graph.tensors[root_tensor].?;
@@ -601,6 +625,7 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
             for (0..output.shape.rank) |axis| destination_strides[axis] = output.layout.strides[axis];
             emitRemapTensor(
                 graph,
+                facts,
                 group,
                 root_tensor,
                 output.layout.offset,
@@ -610,7 +635,7 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
             if (built.segment_count != segment_count) @compileError("remap segment counting disagrees with lowering");
             for (0..built.segment_count) |segment_index| {
                 const source_tensor = built.source_tensors[segment_index];
-                if (sunkMapGroupForTensor(graph, source_tensor, fusion_regions, remap_regions)) |map_group| {
+                if (sunkMapGroupForTensor(graph, source_tensor, fusion_regions, sinks)) |map_group| {
                     var segment = &built.segments[segment_index];
                     const producer_tensor = graph.nodes[map_group.root_node].?.result;
                     const producer = graph.tensors[producer_tensor].?;
@@ -637,7 +662,7 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
             comptime graph: anytype,
             comptime tensor_id: usize,
             comptime fusion_regions: FusionRegions,
-            comptime remap_regions: RemapRegions,
+            comptime sinks: SinkSelection,
         ) ?*const Analysis.MapGroup(capacity.max_nodes) {
             const storage_tensor = graph.tensors[tensor_id].?.storage_tensor;
             const producer_id = switch (graph.tensors[storage_tensor].?.origin) {
@@ -649,59 +674,13 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
                 .reduction => return null,
             };
             const group = fusion_regions.map_storage[map_id].?;
-            if (group.root_node != producer_id or !canSink(graph, group, remap_regions)) return null;
+            if (group.root_node != producer_id or !sinks[producer_id]) return null;
             return group;
-        }
-
-        fn countRemapSegments(comptime graph: anytype, comptime group: anytype, comptime tensor_id: usize) usize {
-            const producer_id = switch (graph.tensors[tensor_id].?.origin) {
-                .node => |id| id,
-                .source, .literal => return 1,
-            };
-            if (!group.nodes.isSet(producer_id)) return 1;
-            const node = graph.nodes[producer_id].?;
-            return switch (node.op.compute) {
-                .concat => blk: {
-                    var count: usize = 0;
-                    for (0..node.input_count) |input_index| {
-                        count += countRemapSegments(graph, group, graph.input_refs[node.input_start + input_index].?);
-                    }
-                    break :blk count;
-                },
-                .shift => |attrs| blk: {
-                    const output = graph.tensors[node.result].?;
-                    var count: usize = 1;
-                    for (0..output.shape.rank) |axis| {
-                        count *= axisRuns(output.shape.at(axis), attrs.offsets[axis], attrs.boundary).count;
-                    }
-                    break :blk count;
-                },
-                .slice_loop => |attrs| blk: {
-                    const output = graph.tensors[node.result].?;
-                    const loop_axis: usize = @intCast(attrs.axis);
-                    var count: usize = 0;
-                    for (attrs.iterations) |iteration| {
-                        var iteration_count: usize = 1;
-                        var offset_axis: usize = 0;
-                        for (0..output.shape.rank) |axis| {
-                            if (axis == loop_axis) continue;
-                            iteration_count *= axisRuns(
-                                output.shape.at(axis),
-                                iteration.offsets[offset_axis],
-                                sliceLoopBoundary(iteration.boundary),
-                            ).count;
-                            offset_axis += 1;
-                        }
-                        count += iteration_count;
-                    }
-                    break :blk count;
-                },
-                else => unreachable,
-            };
         }
 
         fn emitRemapTensor(
             comptime graph: anytype,
+            comptime facts: GraphFacts,
             comptime group: anytype,
             comptime tensor_id: usize,
             comptime destination_offset: usize,
@@ -722,24 +701,20 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
 
             const node = graph.nodes[producer_id].?;
             switch (node.op.compute) {
-                .concat => |attrs| {
-                    const axis: usize = @intCast(attrs.axis);
-                    var axis_offset: usize = 0;
-                    for (0..node.input_count) |input_index| {
-                        const input_id = graph.input_refs[node.input_start + input_index].?;
-                        const input = graph.tensors[input_id].?;
+                .concat => {
+                    const mapping = facts.coordinates.forNode(producer_id).?;
+                    for (mapping.cases) |case| {
+                        const guard = case.guard.?;
                         const offset: usize = @intCast(
                             @as(isize, @intCast(destination_offset)) +
-                                @as(isize, @intCast(axis_offset)) * destination_strides[axis],
+                                @as(isize, @intCast(guard.start)) * destination_strides[guard.axis],
                         );
-                        emitRemapTensor(graph, group, input_id, offset, destination_strides, built);
-                        axis_offset += input.shape.at(axis);
+                        emitRemapTensor(graph, facts, group, case.input, offset, destination_strides, built);
                     }
                 },
-                .shift => |attrs| emitShift(
+                .shift => emitShift(
                     graph,
-                    node,
-                    attrs,
+                    facts.coordinates.forNode(producer_id).?,
                     destination_offset,
                     destination_strides,
                     built,
@@ -782,15 +757,13 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
 
         fn emitShift(
             comptime graph: anytype,
-            comptime node: anytype,
-            comptime attrs: Semantic.Op.Compute.ShiftAttrs,
+            comptime mapping: *const Analysis.CoordinateMapping(capacity.max_rank),
             comptime destination_offset: usize,
             comptime destination_strides: [Plan.SegmentedPlan.max_rank]isize,
             built: anytype,
         ) void {
-            const input_id = graph.input_refs[node.input_start].?;
-            const output = graph.tensors[node.result].?;
-            if (output.shape.rank == 0) {
+            const input_id = mapping.cases[0].input;
+            if (mapping.shape.len == 0) {
                 emitLeaf(graph, input_id, destination_offset, destination_strides, built);
                 return;
             }
@@ -800,10 +773,8 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
             const destination_starts: [Plan.SegmentedPlan.max_rank]usize = @splat(0);
             emitShiftAxis(
                 graph,
-                node,
-                attrs,
+                mapping,
                 input_id,
-                output,
                 destination_offset,
                 destination_strides,
                 0,
@@ -897,7 +868,7 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
                 return;
             }
 
-            const runs = axisRuns(
+            const runs = ShiftCoordinates.runs(
                 output.shape.at(axis),
                 iteration.offsets[offset_axis],
                 sliceLoopBoundary(iteration.boundary),
@@ -1052,10 +1023,8 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
 
         fn emitShiftAxis(
             comptime graph: anytype,
-            comptime node: anytype,
-            comptime attrs: Semantic.Op.Compute.ShiftAttrs,
+            comptime mapping: *const Analysis.CoordinateMapping(capacity.max_rank),
             comptime input_id: usize,
-            comptime output: anytype,
             comptime destination_offset: usize,
             comptime destination_strides: [Plan.SegmentedPlan.max_rank]isize,
             comptime axis: usize,
@@ -1066,9 +1035,8 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
             comptime destination_starts: [Plan.SegmentedPlan.max_rank]usize,
             built: anytype,
         ) void {
-            const runs = axisRuns(output.shape.at(axis), attrs.offsets[axis], attrs.boundary);
-            inline for (0..runs.count) |run_index| {
-                const run = runs.values[run_index];
+            const shift = mapping.cases[0].coordinates[axis].shift;
+            inline for (shift.runs) |run| {
                 var next_extents = extents;
                 var next_source_starts = source_starts;
                 var next_source_steps = source_steps;
@@ -1080,13 +1048,11 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
                     next_source_steps[axis] = run.source_step;
                 }
                 const next_outside = outside or run.source_start == null;
-                if (axis + 1 < output.shape.rank) {
+                if (axis + 1 < mapping.shape.len) {
                     emitShiftAxis(
                         graph,
-                        node,
-                        attrs,
+                        mapping,
                         input_id,
-                        output,
                         destination_offset,
                         destination_strides,
                         axis + 1,
@@ -1100,9 +1066,9 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
                 } else {
                     emitShiftSegment(
                         graph,
-                        node,
+                        mapping,
                         input_id,
-                        output.shape.rank,
+                        mapping.shape.len,
                         destination_offset,
                         destination_strides,
                         next_outside,
@@ -1118,7 +1084,7 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
 
         fn emitShiftSegment(
             comptime graph: anytype,
-            comptime node: anytype,
+            comptime mapping: *const Analysis.CoordinateMapping(capacity.max_rank),
             comptime input_id: usize,
             comptime rank: usize,
             comptime destination_base: usize,
@@ -1131,7 +1097,7 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
             built: anytype,
         ) void {
             const selected_input_id = if (outside)
-                graph.input_refs[node.input_start + 1].?
+                mapping.fallback.?
             else
                 input_id;
             const input = graph.tensors[selected_input_id].?;
@@ -1169,171 +1135,6 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
             built.inputs[index] = tensor_id;
             built.input_count += 1;
             return index;
-        }
-
-        const AxisRun = struct {
-            output_start: usize,
-            length: usize,
-            source_start: ?usize,
-            source_step: isize,
-        };
-
-        fn AxisRuns(comptime extent: usize) type {
-            return struct {
-                values: [extent]AxisRun = undefined,
-                count: usize = 0,
-            };
-        }
-
-        fn axisRuns(
-            comptime extent: usize,
-            comptime offset: isize,
-            comptime boundary: Semantic.Op.Compute.ShiftAttrs.Boundary,
-        ) AxisRuns(extent) {
-            var result: AxisRuns(extent) = .{};
-            if (boundary == .constant) {
-                if (offset >= 0) {
-                    const displacement: usize = @intCast(offset);
-                    if (displacement >= extent) {
-                        result.values[0] = .{
-                            .output_start = 0,
-                            .length = extent,
-                            .source_start = null,
-                            .source_step = 0,
-                        };
-                        result.count = 1;
-                        return result;
-                    }
-                    if (displacement != 0) {
-                        result.values[result.count] = .{
-                            .output_start = 0,
-                            .length = displacement,
-                            .source_start = null,
-                            .source_step = 0,
-                        };
-                        result.count += 1;
-                    }
-                    result.values[result.count] = .{
-                        .output_start = displacement,
-                        .length = extent - displacement,
-                        .source_start = 0,
-                        .source_step = 1,
-                    };
-                    result.count += 1;
-                    return result;
-                }
-
-                const displacement: usize = @intCast(@abs(offset));
-                if (displacement >= extent) {
-                    result.values[0] = .{
-                        .output_start = 0,
-                        .length = extent,
-                        .source_start = null,
-                        .source_step = 0,
-                    };
-                    result.count = 1;
-                    return result;
-                }
-                result.values[0] = .{
-                    .output_start = 0,
-                    .length = extent - displacement,
-                    .source_start = displacement,
-                    .source_step = 1,
-                };
-                result.count = 1;
-                if (displacement != 0) {
-                    result.values[1] = .{
-                        .output_start = extent - displacement,
-                        .length = displacement,
-                        .source_start = null,
-                        .source_step = 0,
-                    };
-                    result.count = 2;
-                }
-                return result;
-            }
-            var coordinate: usize = 0;
-            while (coordinate < extent) {
-                const first = remapCoordinate(coordinate, extent, offset, boundary);
-                var length: usize = 1;
-                var step: isize = 0;
-                if (coordinate + 1 < extent) {
-                    const second = remapCoordinate(coordinate + 1, extent, offset, boundary);
-                    if (first == null and second == null) {
-                        while (coordinate + length < extent and
-                            remapCoordinate(coordinate + length, extent, offset, boundary) == null)
-                        {
-                            length += 1;
-                        }
-                    } else if (first != null and second != null) {
-                        step = @as(isize, @intCast(second.?)) - @as(isize, @intCast(first.?));
-                        if (step >= -1 and step <= 1) {
-                            var previous = second.?;
-                            length = 2;
-                            while (coordinate + length < extent) {
-                                const next = remapCoordinate(coordinate + length, extent, offset, boundary) orelse break;
-                                if (@as(isize, @intCast(next)) - @as(isize, @intCast(previous)) != step) break;
-                                previous = next;
-                                length += 1;
-                            }
-                        }
-                    }
-                }
-                result.values[result.count] = .{
-                    .output_start = coordinate,
-                    .length = length,
-                    .source_start = first,
-                    .source_step = step,
-                };
-                result.count += 1;
-                coordinate += length;
-            }
-            return result;
-        }
-
-        fn remapCoordinate(
-            coordinate: usize,
-            extent: usize,
-            comptime offset: isize,
-            comptime boundary: Semantic.Op.Compute.ShiftAttrs.Boundary,
-        ) ?usize {
-            return switch (boundary) {
-                .wrap => blk: {
-                    const displacement: usize = @intCast(@mod(@as(i128, offset), @as(i128, @intCast(extent))));
-                    break :blk if (coordinate >= displacement)
-                        coordinate - displacement
-                    else
-                        extent - (displacement - coordinate);
-                },
-                .edge => blk: {
-                    if (offset >= 0) {
-                        const displacement: usize = @intCast(offset);
-                        break :blk if (displacement >= extent or coordinate < displacement) 0 else coordinate - displacement;
-                    }
-                    const displacement: usize = @intCast(@abs(offset));
-                    break :blk if (displacement >= extent or coordinate >= extent - displacement) extent - 1 else coordinate + displacement;
-                },
-                .reflect => blk: {
-                    if (extent == 1) break :blk 0;
-                    const period = @as(u128, extent - 1) * 2;
-                    const displacement: u128 = @intCast(@mod(@as(i128, offset), @as(i128, @intCast(period))));
-                    const phase = if (@as(u128, coordinate) >= displacement)
-                        @as(u128, coordinate) - displacement
-                    else
-                        period - (displacement - coordinate);
-                    break :blk @intCast(if (phase < extent) phase else period - phase);
-                },
-                .constant => blk: {
-                    if (offset >= 0) {
-                        const displacement: usize = @intCast(offset);
-                        if (displacement > coordinate) break :blk null;
-                        break :blk coordinate - displacement;
-                    }
-                    const displacement: usize = @intCast(@abs(offset));
-                    if (displacement >= extent or coordinate >= extent - displacement) break :blk null;
-                    break :blk coordinate + displacement;
-                },
-            };
         }
 
         fn MapBuildResult(comptime graph: anytype) type {

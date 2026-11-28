@@ -2,12 +2,14 @@ const Elementwise = @import("../../operations/elementwise.zig");
 const Reduction = @import("../../operations/reduction.zig");
 const Graph = @import("../../core/graph.zig");
 const Traversal = @import("../traversal.zig");
+const Coordinates = @import("coordinates.zig");
 
 pub fn SemanticAnalysis(comptime capacity: Graph.Capacity) type {
     return struct {
         pub fn analyze(comptime Validated: type) Facts(capacity) {
             const graph = Validated.graph;
             var result: Facts(capacity) = .{};
+            result.coordinates = Coordinates.Analysis(capacity).analyze(graph);
             result.dependencies = DependencyGraph(capacity).build(graph);
             for (0..graph.tensor_ct) |id| {
                 result.use_counts[id] = result.dependencies.consumer_offsets[id + 1] -
@@ -51,5 +53,6 @@ pub fn Facts(comptime capacity: Graph.Capacity) type {
         use_counts: [capacity.max_tensors]usize = @splat(0),
         is_output: [capacity.max_tensors]bool = @splat(false),
         dependencies: DependencyGraph(capacity) = .{},
+        coordinates: Coordinates.Facts(capacity) = .{},
     };
 }

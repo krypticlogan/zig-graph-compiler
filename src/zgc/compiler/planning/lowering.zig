@@ -19,19 +19,19 @@ pub fn Lowering(comptime capacity: Graph.Capacity) type {
 
         pub fn lower(
             comptime source_graph: SemanticGraph,
-            comptime topological_order: [capacity.max_nodes]usize,
+            comptime facts: *const Analysis.Facts(capacity),
             comptime fusion_regions: FusionRegions,
             comptime remap_regions: RemapRegions,
             comptime contraction_strategies: [capacity.max_nodes]?ContractionPlanner.Plan.Strategy,
         ) Program(capacity, Execution.Op) {
             return comptime blk: {
                 var program: ProgramBuilder(capacity, Execution.Op) = .{};
-
-                for (topological_order[0..source_graph.node_ct]) |node_id| {
+                const sinks = MapPlanner.selectSinks(source_graph, facts, fusion_regions, remap_regions);
+                for (facts.dependencies.topological_order[0..source_graph.node_ct]) |node_id| {
                     if (remap_regions.node_region[node_id]) |region_id| {
                         const group = remap_regions.groups[region_id].?;
                         if (node_id != group.root_node) continue;
-                        const Planned = MapPlanner.planRemap(source_graph, group, fusion_regions, remap_regions);
+                        const Planned = MapPlanner.planRemap(source_graph, facts, group, fusion_regions, sinks);
                         insertInvocation(
                             &program,
                             .{ .compute = .{ .kernel = .{ .map = Planned.kernel_plan } } },
@@ -56,7 +56,7 @@ pub fn Lowering(comptime capacity: Graph.Capacity) type {
                             .map => |map_id| {
                                 const group = fusion_regions.map_storage[map_id].?;
                                 if (node_id != group.root_node) continue;
-                                if (MapPlanner.canSink(source_graph, group, remap_regions)) continue;
+                                if (sinks[group.root_node]) continue;
                                 const Planned = MapPlanner.planMap(source_graph, group);
                                 insertInvocation(
                                     &program,
@@ -71,7 +71,7 @@ pub fn Lowering(comptime capacity: Graph.Capacity) type {
 
                     const node = source_graph.nodes[node_id].?;
                     if (node.op == .view and
-                        MapPlanner.sunkMapGroupForTensor(source_graph, node.result, fusion_regions, remap_regions) != null)
+                        MapPlanner.sunkMapGroupForTensor(source_graph, node.result, fusion_regions, sinks) != null)
                     {
                         continue;
                     }
@@ -85,8 +85,8 @@ pub fn Lowering(comptime capacity: Graph.Capacity) type {
                     }
                     insertInvocation(&program, executable, &inputs, &.{node.result});
                 }
-
-                break :blk program.finish(source_graph);
+                const finished = program.finish(source_graph);
+                break :blk finished;
             };
         }
 
