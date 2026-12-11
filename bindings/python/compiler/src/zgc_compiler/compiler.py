@@ -12,7 +12,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from .artifact import CompiledArtifact
-from .config import SUPPORTED_ABI_VERSION, CompilerConfig
+from .config import SUPPORTED_ABI_VERSION, SUPPORTED_ZGC_VERSION, CompilerConfig
 from .errors import CompilationError, CompilerError
 from .frontend import FrozenGraph, Graph
 from .toolchain import ZigToolchain, resolve_zig
@@ -28,7 +28,7 @@ def _artifact_name(name: str) -> str:
 
 
 class Compiler:
-    """Use the native ZGC CLI to compile and inspect executable artifacts."""
+    """Use the ZGC CLI to compile and inspect executable artifacts."""
 
     def __init__(self, config: CompilerConfig | None = None) -> None:
         self.config = config or CompilerConfig()
@@ -41,19 +41,22 @@ class Compiler:
         )
 
     def _native_cli(self) -> Path:
-        configured = self.config.zgc_cli or os.environ.get("ZGC_CLI")
+        configured = self.config.zgc_cli
+        if not configured or configured == "auto":
+            configured = os.environ.get("ZGC_CLI")
         if configured and configured != "auto":
             executable = shutil.which(os.fspath(configured))
             if executable is None:
                 raise CompilerError(f"native ZGC CLI does not exist: {configured}")
             return Path(executable).resolve()
+        binary = "zgc.exe" if os.name == "nt" else "zgc"
         root = self.config.zgc_root or os.environ.get("ZGC_SOURCE_ROOT")
         if root is not None:
-            local = Path(root).expanduser().resolve() / "zig-out" / "bin" / "zgc"
+            local = Path(root).expanduser().resolve() / "zig-out" / "bin" / binary
             if local.is_file():
                 return local
         for parent in (Path.cwd().resolve(), *Path.cwd().resolve().parents):
-            local = parent / "zig-out" / "bin" / "zgc"
+            local = parent / "zig-out" / "bin" / binary
             if (parent / "src" / "root.zig").is_file() and local.is_file():
                 return local
         found = shutil.which("zgc")
@@ -110,11 +113,7 @@ class Compiler:
         ]
         if name is not None:
             command.extend(("--name", _artifact_name(name)))
-        if self.config.inspectable:
-            command.append("--inspectable")
         if self.config.bind_outputs:
-            if definition_path.suffix != ".zgir":
-                raise CompilerError("bound output selection requires a .zgir graph")
             command.append("--bind-outputs")
         if self.config.zgc_root is not None:
             command.extend(
@@ -122,15 +121,9 @@ class Compiler:
             )
         if self.config.target is not None:
             command.extend(("--target", self.config.target))
-        if definition_path.suffix == ".zgir":
-            command.extend(("--selection-target", self.config.selection_target))
-            if self.config.frontier_index is not None:
-                command.extend(("--frontier-index", str(self.config.frontier_index)))
-        elif (
-            self.config.frontier_index is not None
-            or self.config.selection_target != "balanced"
-        ):
-            raise CompilerError("executable selection options require a .zgir graph")
+        if self.config.cpu is not None:
+            command.extend(("--cpu", self.config.cpu))
+        command.extend(self._optimization_arguments())
         for module_name, path in sorted((imports or {}).items()):
             if definition_path.suffix == ".zgir":
                 raise CompilerError(
@@ -155,7 +148,7 @@ class Compiler:
     def _compile_graph(
         self, graph: Graph | FrozenGraph | str, *, name: str = "executable"
     ) -> CompiledArtifact:
-        """Return a cached graph artifact or delegate compilation to native ZGC."""
+        """Return a cached graph artifact or delegate compilation to ZGC."""
         if isinstance(graph, (Graph, FrozenGraph)):
             fingerprint = graph.fingerprint
         elif isinstance(graph, str):
@@ -195,13 +188,17 @@ class Compiler:
         root = self._source_root(native)
         settings = {
             "format": 1,
+            "compiler_version": SUPPORTED_ZGC_VERSION,
             "abi": SUPPORTED_ABI_VERSION,
             "name": name,
             "optimize": self.config.optimize,
             "target": self.config.target,
             "selection_target": self.config.selection_target,
             "frontier_index": self.config.frontier_index,
-            "inspectable": self.config.inspectable,
+            "max_executables": self.config.max_executables,
+            "max_composition_attempts": self.config.max_composition_attempts,
+            "search_time": self.config.search_time,
+            "cpu": self.config.cpu,
             "bind_outputs": self.config.bind_outputs,
             "native": str(native),
             "native_stamp": self._file_stamp(native),
@@ -227,7 +224,7 @@ class Compiler:
         if configured is not None:
             return Path(configured).expanduser().resolve()
         for candidate in (
-            native.parents[2],
+            native.parent.parent.parent,
             Path.cwd().resolve(),
             *Path.cwd().resolve().parents,
         ):
@@ -295,22 +292,38 @@ class Compiler:
         executable: CompiledArtifact | str | os.PathLike[str],
         section: str = "all",
     ) -> str:
-        """Return native ZGC's inspection text for a compiled executable."""
+        """Return the CLI's inspection text for a compiled executable."""
         path = (
             executable.path if isinstance(executable, CompiledArtifact) else executable
         )
         return self._run("inspect", str(Path(path).expanduser().resolve()), section)
 
     def cache_path(self) -> Path:
-        """Return the cache path selected by native ZGC."""
+        """Return the cache path selected by ZGC."""
         return Path(
             self._run(
                 "cache", "path", "--cache-dir", str(self.config.cache_path)
             ).strip()
         )
 
+    def version(self) -> str:
+        """Return the version reported by the configured ZGC CLI."""
+        return self._run("--version").strip().removeprefix("zgc ")
+
+    def _optimization_arguments(self) -> list[str]:
+        arguments = [
+            "--selection-target", self.config.selection_target,
+            "--max-executables", str(self.config.max_executables),
+            "--max-composition-attempts", str(self.config.max_composition_attempts),
+        ]
+        if self.config.frontier_index is not None:
+            arguments.extend(("--frontier-index", str(self.config.frontier_index)))
+        if self.config.search_time is not None:
+            arguments.extend(("--search-time", self.config.search_time))
+        return arguments
+
     def clear_cache(self) -> None:
-        """Ask native ZGC to clear the configured cache."""
+        """Ask ZGC to clear the configured cache."""
         self._run("cache", "clear", "--cache-dir", str(self.config.cache_path))
 
     @staticmethod

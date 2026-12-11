@@ -7,12 +7,14 @@ from pathlib import Path
 from typing import Literal
 
 from zgc import ABI_VERSION
+from ._version import __version__
 
 OptimizeMode = Literal["Debug", "ReleaseSafe", "ReleaseFast", "ReleaseSmall"]
 SelectionTarget = Literal["balanced", "memory", "fast", "small"]
 ZigSelection = str | PathLike[str]
 
-SUPPORTED_ZIG_VERSION = "0.17.0"
+SUPPORTED_ZIG_VERSION = "0.17.1"
+SUPPORTED_ZGC_VERSION = __version__
 SUPPORTED_ABI_VERSION = ABI_VERSION
 
 
@@ -26,7 +28,7 @@ class CompilerConfig:
 
     ``zig`` accepts an explicit executable path or ``"auto"``. Automatic
     resolution checks ``ZGC_ZIG``, the managed toolchain cache, and ``PATH``.
-    ``zgc_cli`` selects the native CLI. ``zgc_root`` identifies the ZGC
+    ``zgc_cli`` selects the ZGC CLI. ``zgc_root`` identifies the ZGC
     source checkout used when compiling executables.
     """
 
@@ -39,7 +41,10 @@ class CompilerConfig:
     target: str | None = None
     selection_target: SelectionTarget = "balanced"
     frontier_index: int | None = None
-    inspectable: bool = False
+    max_executables: int = 128
+    max_composition_attempts: int = 1024
+    search_time: str | None = None
+    cpu: str | None = None
     bind_outputs: bool = False
     zig_version: str = SUPPORTED_ZIG_VERSION
 

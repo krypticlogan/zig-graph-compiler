@@ -1,6 +1,18 @@
 const std = @import("std");
 const zgc = @import("zgc_internal").api;
 
+test "semantic ZGIR replay exposes frontend constants before optimization" {
+    const semantic = zgc.semantic_zgir.fromText(
+        \\zgir 1
+        \\%0 = input(name="x", dtype=f32, shape=[2], binding=bound)
+        \\%1 = relu(%0)
+        \\outputs = [%1]
+    );
+    try std.testing.expectEqual(@as(usize, 1), semantic.definition.node_count);
+    try std.testing.expectEqualStrings("x", semantic.definition.source_names[0]);
+    try std.testing.expectEqual(.bound, semantic.source_configuration[0].binding);
+}
+
 test "serialized frontend instantiates a definition" {
     const source =
         \\zgir 1

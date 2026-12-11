@@ -101,18 +101,21 @@ outputs = [%3]
 
         self.assertEqual(artifact.path, library.resolve())
 
-    def test_inspectable_flag_is_forwarded_and_separates_cache_entries(self) -> None:
+    def test_zig_and_zgir_accept_search_and_output_options(self) -> None:
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            definition = root / "graph.zgir"
-            definition.write_text("zgir 1\noutputs = []\n", encoding="utf-8")
             library = root / "graph.dylib"
             library.touch()
-            toolchain = zgc.ZigToolchain(root / "zig", "0.17.0", False)
+            toolchain = zgc.ZigToolchain(root / "zig", zgc.SUPPORTED_ZIG_VERSION, False)
             paths = []
-            for inspectable in (False, True):
+            for suffix, budget in (("zig", "10ms"), ("zgir", "20ms")):
+                definition = root / f"graph.{suffix}"
+                definition.write_text("", encoding="utf-8")
                 compiler = zgc.Compiler(
-                    zgc.CompilerConfig(cache_dir=root, inspectable=inspectable)
+                    zgc.CompilerConfig(cache_dir=root, bind_outputs=True,
+                                       selection_target="memory", frontier_index=0,
+                                       max_executables=8, max_composition_attempts=16,
+                                       search_time=budget)
                 )
                 with (
                     patch.object(compiler, "toolchain", return_value=toolchain),
@@ -131,8 +134,21 @@ outputs = [%3]
                     ):
                         compiler.compile(definition)
                 command = run.call_args.args
-                self.assertEqual("--inspectable" in command, inspectable)
+                self.assertIn("--bind-outputs", command)
+                self.assertEqual(command[command.index("--selection-target") + 1], "memory")
+                self.assertEqual(command[command.index("--max-executables") + 1], "8")
+                self.assertEqual(command[command.index("--max-composition-attempts") + 1], "16")
+                self.assertEqual(command[command.index("--search-time") + 1], budget)
             self.assertNotEqual(paths[0], paths[1])
+
+    def test_cli_environment_override_and_version(self) -> None:
+        compiler = zgc.Compiler()
+        with patch.dict("os.environ", {"ZGC_CLI": "/custom/zgc"}), patch(
+            "shutil.which", return_value="/custom/zgc"
+        ):
+            self.assertEqual(compiler._native_cli(), Path("/custom/zgc"))
+        with patch.object(compiler, "_run", return_value="zgc 0.2.0\n"):
+            self.assertEqual(compiler.version(), "0.2.0")
 
 
 if __name__ == "__main__":

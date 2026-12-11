@@ -1,3 +1,4 @@
+const Memory = @import("memory.zig");
 const std = @import("std");
 const Diagnostics = @import("diagnostics.zig");
 const Graph = @import("../core/graph.zig");
@@ -10,16 +11,24 @@ const ScalarValue = @import("../storage/dtype.zig").ScalarValue;
 /// Provenance retained across semantic graph rewrites. Forward entries are
 /// null when an original node or tensor was removed. Several original tensors
 /// may map to one optimized tensor when an identity view is eliminated.
-pub fn Provenance(comptime capacity: Graph.Capacity) type {
+pub fn Provenance(comptime capacity: ?Graph.Capacity) type {
     return struct {
-        raw_to_optimized_tensor: [capacity.max_tensors]?Tensor.Id = @splat(null),
-        optimized_to_raw_tensor: [capacity.max_tensors]?Tensor.Id = @splat(null),
-        raw_to_optimized_node: [capacity.max_nodes]?usize = @splat(null),
-        optimized_to_raw_node: [capacity.max_nodes]?usize = @splat(null),
+        pub fn workspace(value: @This()) @This() {
+            var result = value;
+            result.raw_to_optimized_tensor = Memory.array(?Tensor.Id, if (capacity) |c| c.max_tensors else null, Memory.sizes().max_tensors, null);
+            result.optimized_to_raw_tensor = Memory.array(?Tensor.Id, if (capacity) |c| c.max_tensors else null, Memory.sizes().max_tensors, null);
+            result.raw_to_optimized_node = Memory.array(?usize, if (capacity) |c| c.max_nodes else null, Memory.sizes().max_nodes, null);
+            result.optimized_to_raw_node = Memory.array(?usize, if (capacity) |c| c.max_nodes else null, Memory.sizes().max_nodes, null);
+            return result;
+        }
+        raw_to_optimized_tensor: Memory.Array(?Tensor.Id, if (capacity) |c| c.max_tensors else null) = if (capacity != null) @splat(null) else &.{},
+        optimized_to_raw_tensor: Memory.Array(?Tensor.Id, if (capacity) |c| c.max_tensors else null) = if (capacity != null) @splat(null) else &.{},
+        raw_to_optimized_node: Memory.Array(?usize, if (capacity) |c| c.max_nodes else null) = if (capacity != null) @splat(null) else &.{},
+        optimized_to_raw_node: Memory.Array(?usize, if (capacity) |c| c.max_nodes else null) = if (capacity != null) @splat(null) else &.{},
     };
 }
 
-pub fn Result(comptime capacity: Graph.Capacity) type {
+pub fn Result(comptime capacity: ?Graph.Capacity) type {
     return struct {
         graph: Graph.Graph(capacity, Semantic.Op),
         provenance: Provenance(capacity),
@@ -28,12 +37,12 @@ pub fn Result(comptime capacity: Graph.Capacity) type {
 
 /// Apply semantics-preserving structural normalization, then remove every
 /// value that cannot contribute to a declared graph output.
-pub fn SemanticOptimization(comptime capacity: Graph.Capacity) type {
+pub fn SemanticOptimization(comptime capacity: ?Graph.Capacity) type {
     return struct {
         const SemanticGraph = Graph.Graph(capacity, Semantic.Op);
         const RewriteResult = Result(capacity);
 
-        pub fn optimize(comptime raw: SemanticGraph, comptime diagnostics: Diagnostics.Options) RewriteResult {
+        pub fn optimize(raw: SemanticGraph, comptime diagnostics: Diagnostics.Options) RewriteResult {
             const Trace = Diagnostics.Trace(diagnostics);
             Trace.begin(.semantic_canonicalization);
             const canonical = canonicalize(raw, diagnostics);
@@ -50,7 +59,7 @@ pub fn SemanticOptimization(comptime capacity: Graph.Capacity) type {
             };
         }
 
-        fn canonicalize(comptime raw: SemanticGraph, comptime diagnostics: Diagnostics.Options) RewriteResult {
+        fn canonicalize(raw: SemanticGraph, comptime diagnostics: Diagnostics.Options) RewriteResult {
             const Trace = Diagnostics.Trace(diagnostics);
             Trace.begin(.canonical_use_counts);
             const use_counts = countUses(raw);
@@ -65,13 +74,13 @@ pub fn SemanticOptimization(comptime capacity: Graph.Capacity) type {
             const tensor_order = topologicalTensorOrder(raw);
             Trace.end(.canonical_tensor_order, .{ .entries = tensor_order.len });
             Trace.begin(.canonical_rewrite);
-            var result: RewriteResult = .{ .graph = .init(), .provenance = .{} };
+            var result: RewriteResult = .{ .graph = .init(), .provenance = .workspace(.{}) };
 
             // Prefer the original tensor order whenever it is dependency
             // valid, but defer a tensor whose producer, inputs, or storage
             // root have not been visited. Existing graph identities therefore
             // remain stable without treating tensor IDs as an execution order.
-            inline for (tensor_order[0..raw.tensor_ct]) |old_tensor_id| {
+            for (tensor_order[0..raw.tensor_ct]) |old_tensor_id| {
                 const old_info = raw.tensors[old_tensor_id].?;
                 switch (old_info.origin) {
                     .source => |source_index| {
@@ -101,19 +110,19 @@ pub fn SemanticOptimization(comptime capacity: Graph.Capacity) type {
                         if (folded_concats[old_node_id]) continue;
                         const old_node = raw.nodes[old_node_id].?;
                         var op = old_node.op;
-                        var inputs: [capacity.max_input_refs]Tensor.Id = undefined;
+                        var inputs: Memory.Array(Tensor.Id, if (capacity) |c| c.max_input_refs else null) = Memory.array(Tensor.Id, if (capacity) |c| c.max_input_refs else null, Memory.sizes().max_input_refs, undefined);
                         var input_count: usize = 0;
 
                         switch (old_node.op) {
                             .compute => |compute| switch (compute) {
                                 .concat => |attrs| {
-                                    appendConcatInputs(raw, folded_concats, old_node, attrs.axis, result.provenance, &inputs, &input_count);
+                                    appendConcatInputs(raw, folded_concats, old_node, attrs.axis, result.provenance, inputs[0..], &input_count);
                                 },
-                                else => appendMappedInputs(raw, old_node, result.provenance, &inputs, &input_count),
+                                else => appendMappedInputs(raw, old_node, result.provenance, inputs[0..], &input_count),
                             },
                             .view => |view| {
-                                appendMappedInputs(raw, old_node, result.provenance, &inputs, &input_count);
-                                composeView(&result.graph, &op, &inputs, &input_count, view);
+                                appendMappedInputs(raw, old_node, result.provenance, inputs[0..], &input_count);
+                                composeView(&result.graph, &op, inputs[0..], &input_count, view);
                             },
                         }
 
@@ -157,34 +166,35 @@ pub fn SemanticOptimization(comptime capacity: Graph.Capacity) type {
                 }
             }
 
-            inline for (0..raw.output_ct) |output_index| {
+            for (0..raw.output_ct) |output_index| {
                 const old_output = raw.outputs[output_index].?;
                 result.graph.insertOutput(result.provenance.raw_to_optimized_tensor[old_output] orelse
-                    @compileError("semantic canonicalization removed a graph output"));
+                    Memory.fail("semantic canonicalization removed a graph output"));
             }
             Trace.end(.canonical_rewrite, .{ .nodes = result.graph.node_ct, .tensors = result.graph.tensor_ct });
             return result;
         }
 
-        fn eliminateDead(comptime source: SemanticGraph) RewriteResult {
-            var live_tensors: [capacity.max_tensors]bool = @splat(false);
-            var live_nodes: [capacity.max_nodes]bool = @splat(false);
-            inline for (0..source.output_ct) |output_index| {
-                markLive(source, source.outputs[output_index].?, &live_tensors, &live_nodes);
+        fn eliminateDead(source: SemanticGraph) RewriteResult {
+            var live_tensors: Memory.Array(bool, if (capacity) |c| c.max_tensors else null) = Memory.array(bool, if (capacity) |c| c.max_tensors else null, Memory.sizes().max_tensors, false);
+            var live_nodes: Memory.Array(bool, if (capacity) |c| c.max_nodes else null) = Memory.array(bool, if (capacity) |c| c.max_nodes else null, Memory.sizes().max_nodes, false);
+            var pending = Memory.array(Tensor.Id, Memory.bound(capacity, "max_tensors"), source.tensor_ct, undefined);
+            for (0..source.output_ct) |output_index| {
+                markLive(source, source.outputs[output_index].?, live_tensors[0..], live_nodes[0..], pending[0..]);
             }
 
-            var result: RewriteResult = .{ .graph = .init(), .provenance = .{} };
-            var node_map: [capacity.max_nodes]?usize = @splat(null);
-            comptime var next_node: usize = 0;
-            inline for (0..source.node_ct) |old_node_id| {
+            var result: RewriteResult = .{ .graph = .init(), .provenance = .workspace(.{}) };
+            var node_map: Memory.Array(?usize, if (capacity) |c| c.max_nodes else null) = Memory.array(?usize, if (capacity) |c| c.max_nodes else null, Memory.sizes().max_nodes, null);
+            var next_node: usize = 0;
+            for (0..source.node_ct) |old_node_id| {
                 if (live_nodes[old_node_id]) {
                     node_map[old_node_id] = next_node;
                     next_node += 1;
                 }
             }
 
-            comptime var next_tensor: usize = 0;
-            inline for (0..source.tensor_ct) |old_tensor_id| {
+            var next_tensor: usize = 0;
+            for (0..source.tensor_ct) |old_tensor_id| {
                 if (live_tensors[old_tensor_id]) {
                     result.provenance.raw_to_optimized_tensor[old_tensor_id] = next_tensor;
                     result.provenance.optimized_to_raw_tensor[next_tensor] = old_tensor_id;
@@ -192,11 +202,11 @@ pub fn SemanticOptimization(comptime capacity: Graph.Capacity) type {
                 }
             }
 
-            inline for (0..source.tensor_ct) |old_tensor_id| {
+            for (0..source.tensor_ct) |old_tensor_id| {
                 if (!live_tensors[old_tensor_id]) continue;
                 var info = source.tensors[old_tensor_id].?;
                 info.storage_tensor = result.provenance.raw_to_optimized_tensor[info.storage_tensor] orelse
-                    @compileError("live tensor aliases dead storage");
+                    Memory.fail("live tensor aliases dead storage");
                 switch (info.origin) {
                     .source => |source_index| {
                         const new_tensor_id = result.graph.insertTensor(info);
@@ -207,19 +217,19 @@ pub fn SemanticOptimization(comptime capacity: Graph.Capacity) type {
                     .literal => _ = result.graph.insertTensor(info),
                     .node => |old_node_id| {
                         info.origin = .{ .node = node_map[old_node_id] orelse
-                            @compileError("live tensor has a dead producer") };
+                            Memory.fail("live tensor has a dead producer") };
                         _ = result.graph.insertTensor(info);
                     },
                 }
             }
 
-            inline for (0..source.node_ct) |old_node_id| {
+            for (0..source.node_ct) |old_node_id| {
                 if (!live_nodes[old_node_id]) continue;
                 const node = source.nodes[old_node_id].?;
-                inline for (0..node.input_count) |input_index| {
+                for (0..node.input_count) |input_index| {
                     const old_input = source.input_refs[node.input_start + input_index].?;
                     result.graph.insertRef(result.provenance.raw_to_optimized_tensor[old_input] orelse
-                        @compileError("live node refers to a dead tensor"));
+                        Memory.fail("live node refers to a dead tensor"));
                 }
                 result.graph.insertNode(.{
                     .op = node.op,
@@ -231,13 +241,13 @@ pub fn SemanticOptimization(comptime capacity: Graph.Capacity) type {
                 result.provenance.raw_to_optimized_node[old_node_id] = new_node_id;
                 result.provenance.optimized_to_raw_node[new_node_id] = old_node_id;
             }
-            inline for (0..source.output_ct) |output_index| {
+            for (0..source.output_ct) |output_index| {
                 result.graph.insertOutput(result.provenance.raw_to_optimized_tensor[source.outputs[output_index].?].?);
             }
             return result;
         }
 
-        fn insertTensor(result: *RewriteResult, comptime old_tensor_id: usize, info: SemanticGraph.TensorInfo) Tensor.Id {
+        fn insertTensor(result: *RewriteResult, old_tensor_id: usize, info: SemanticGraph.TensorInfo) Tensor.Id {
             const new_tensor_id = result.graph.insertTensor(info);
             result.provenance.raw_to_optimized_tensor[old_tensor_id] = new_tensor_id;
             result.provenance.optimized_to_raw_tensor[new_tensor_id] = old_tensor_id;
@@ -252,18 +262,18 @@ pub fn SemanticOptimization(comptime capacity: Graph.Capacity) type {
         ) Tensor.Id {
             if (old_storage == old_result) return new_result;
             return provenance.raw_to_optimized_tensor[old_storage] orelse
-                @compileError("tensor storage root was removed before its alias");
+                Memory.fail("tensor storage root was removed before its alias");
         }
 
         // Iterative DFS to produce a topological ordering of tensors.
         // The order is not unique, but it is guaranteed that every tensor appears after its producer and all of its inputs.
         fn topologicalTensorOrder(
-            comptime graph: SemanticGraph,
-        ) [capacity.max_tensors]usize {
+            graph: SemanticGraph,
+        ) Memory.Array(usize, if (capacity) |c| c.max_tensors else null) {
             const n = graph.tensor_ct;
             // Graph construction and prior rewrites usually retain dependency
             // order. Check edges once and reuse IDs before allocating DFS state.
-            var existing_order: [capacity.max_tensors]usize = @splat(0);
+            var existing_order: Memory.Array(usize, if (capacity) |c| c.max_tensors else null) = Memory.array(usize, if (capacity) |c| c.max_tensors else null, Memory.sizes().max_tensors, 0);
             var ordered = true;
             for (0..n) |id| {
                 existing_order[id] = id;
@@ -279,15 +289,15 @@ pub fn SemanticOptimization(comptime capacity: Graph.Capacity) type {
             if (ordered) return existing_order;
 
             // 0 = unseen, 1 = visiting, 2 = completed
-            var state: [capacity.max_tensors]u8 = @splat(0);
-            var order: [capacity.max_tensors]usize = @splat(0);
+            var state: Memory.Array(u8, if (capacity) |c| c.max_tensors else null) = Memory.array(u8, if (capacity) |c| c.max_tensors else null, Memory.sizes().max_tensors, 0);
+            var order: Memory.Array(usize, if (capacity) |c| c.max_tensors else null) = Memory.array(usize, if (capacity) |c| c.max_tensors else null, Memory.sizes().max_tensors, 0);
 
             const Frame = struct {
                 tensor_id: usize,
                 next_dep: usize,
             };
 
-            var stack: [capacity.max_tensors]Frame = undefined;
+            var stack: Memory.Array(Frame, if (capacity) |c| c.max_tensors else null) = Memory.array(Frame, if (capacity) |c| c.max_tensors else null, Memory.sizes().max_tensors, undefined);
             var depth: usize = 0;
             var count: usize = 0;
 
@@ -354,7 +364,7 @@ pub fn SemanticOptimization(comptime capacity: Graph.Capacity) type {
                                 };
                                 depth += 1;
                             },
-                            1 => @compileError(
+                            1 => Memory.fail(
                                 "semantic graph contains a tensor dependency cycle",
                             ),
                             2 => {},
@@ -373,24 +383,24 @@ pub fn SemanticOptimization(comptime capacity: Graph.Capacity) type {
             return order;
         }
 
-        fn countUses(comptime graph: SemanticGraph) [capacity.max_tensors]usize {
-            var uses: [capacity.max_tensors]usize = @splat(0);
+        fn countUses(graph: SemanticGraph) Memory.Array(usize, if (capacity) |c| c.max_tensors else null) {
+            var uses: Memory.Array(usize, if (capacity) |c| c.max_tensors else null) = Memory.array(usize, if (capacity) |c| c.max_tensors else null, Memory.sizes().max_tensors, 0);
             for (0..graph.input_ref_ct) |ref_index| uses[graph.input_refs[ref_index].?] += 1;
             return uses;
         }
 
-        fn outputSet(comptime graph: SemanticGraph) [capacity.max_tensors]bool {
-            var outputs: [capacity.max_tensors]bool = @splat(false);
+        fn outputSet(graph: SemanticGraph) Memory.Array(bool, if (capacity) |c| c.max_tensors else null) {
+            var outputs: Memory.Array(bool, if (capacity) |c| c.max_tensors else null) = Memory.array(bool, if (capacity) |c| c.max_tensors else null, Memory.sizes().max_tensors, false);
             for (0..graph.output_ct) |index| outputs[graph.outputs[index].?] = true;
             return outputs;
         }
 
         fn findFoldedConcats(
-            comptime graph: SemanticGraph,
-            comptime uses: [capacity.max_tensors]usize,
-            comptime outputs: [capacity.max_tensors]bool,
-        ) [capacity.max_nodes]bool {
-            var folded: [capacity.max_nodes]bool = @splat(false);
+            graph: SemanticGraph,
+            uses: Memory.Array(usize, if (capacity) |c| c.max_tensors else null),
+            outputs: Memory.Array(bool, if (capacity) |c| c.max_tensors else null),
+        ) Memory.Array(bool, if (capacity) |c| c.max_nodes else null) {
+            var folded: Memory.Array(bool, if (capacity) |c| c.max_nodes else null) = Memory.array(bool, if (capacity) |c| c.max_nodes else null, Memory.sizes().max_nodes, false);
             for (0..graph.node_ct) |consumer_id| {
                 const consumer = graph.nodes[consumer_id].?;
                 const consumer_attrs = switch (consumer.op) {
@@ -421,12 +431,12 @@ pub fn SemanticOptimization(comptime capacity: Graph.Capacity) type {
         }
 
         fn appendConcatInputs(
-            comptime graph: SemanticGraph,
-            comptime folded: [capacity.max_nodes]bool,
-            comptime node: SemanticGraph.Node,
-            comptime axis: i8,
+            graph: SemanticGraph,
+            folded: Memory.Array(bool, if (capacity) |c| c.max_nodes else null),
+            node: SemanticGraph.Node,
+            axis: i8,
             provenance: Provenance(capacity),
-            inputs: *[capacity.max_input_refs]Tensor.Id,
+            inputs: []Tensor.Id,
             input_count: *usize,
         ) void {
             for (0..node.input_count) |input_index| {
@@ -454,10 +464,10 @@ pub fn SemanticOptimization(comptime capacity: Graph.Capacity) type {
         }
 
         fn appendMappedInputs(
-            comptime graph: SemanticGraph,
-            comptime node: SemanticGraph.Node,
+            graph: SemanticGraph,
+            node: SemanticGraph.Node,
             provenance: Provenance(capacity),
-            inputs: *[capacity.max_input_refs]Tensor.Id,
+            inputs: []Tensor.Id,
             input_count: *usize,
         ) void {
             for (0..node.input_count) |input_index| {
@@ -466,22 +476,22 @@ pub fn SemanticOptimization(comptime capacity: Graph.Capacity) type {
         }
 
         fn appendMappedInput(
-            comptime old_tensor_id: Tensor.Id,
+            old_tensor_id: Tensor.Id,
             provenance: Provenance(capacity),
-            inputs: *[capacity.max_input_refs]Tensor.Id,
+            inputs: []Tensor.Id,
             input_count: *usize,
         ) void {
             inputs[input_count.*] = provenance.raw_to_optimized_tensor[old_tensor_id] orelse
-                @compileError("semantic rewrite refers to a tensor that has not been produced");
+                Memory.fail("semantic rewrite refers to a tensor that has not been produced");
             input_count.* += 1;
         }
 
         fn composeView(
             graph: *const SemanticGraph,
             op: *Semantic.Op,
-            inputs: *[capacity.max_input_refs]Tensor.Id,
+            inputs: []Tensor.Id,
             input_count: *usize,
-            comptime view: Semantic.Op.View,
+            view: Semantic.Op.View,
         ) void {
             if (input_count.* != 1) return;
             const input_id = inputs[0];
@@ -521,9 +531,9 @@ pub fn SemanticOptimization(comptime capacity: Graph.Capacity) type {
         }
 
         fn identityInput(
-            comptime graph: SemanticGraph,
-            comptime original_output: SemanticGraph.TensorInfo,
-            comptime inputs: []const Tensor.Id,
+            graph: SemanticGraph,
+            original_output: SemanticGraph.TensorInfo,
+            inputs: []const Tensor.Id,
         ) ?Tensor.Id {
             if (inputs.len != 1) return null;
             var candidate: ?Tensor.Id = inputs[0];
@@ -551,55 +561,52 @@ pub fn SemanticOptimization(comptime capacity: Graph.Capacity) type {
         }
 
         fn foldScalarCompute(
-            comptime graph: SemanticGraph,
-            comptime compute: Semantic.Op.Compute,
-            comptime inputs: []const Tensor.Id,
+            graph: SemanticGraph,
+            compute: Semantic.Op.Compute,
+            inputs: []const Tensor.Id,
         ) ?ScalarValue {
             const operation = Elementwise.fromCompute(compute) orelse return null;
             for (inputs) |input_id| {
                 const info = graph.tensors[input_id].?;
                 if (info.shape.rank != 0 or info.origin != .literal) return null;
             }
-            const output_dtype = compute.inferDtype(inputInfos(graph, inputs));
+            var infos: [3]SemanticGraph.TensorInfo = undefined;
+            for (inputs, 0..) |input_id, index| infos[index] = graph.tensors[input_id].?;
+            const output_dtype = compute.inferDtype(infos[0..inputs.len]);
             return switch (operation) {
                 .select => foldSelect(graph, output_dtype, inputs),
                 else => foldHomogeneous(graph, operation, output_dtype, inputs),
             };
         }
 
-        fn InputInfos(comptime count: usize) type {
-            return [count]SemanticGraph.TensorInfo;
-        }
-
-        fn inputInfos(comptime graph: SemanticGraph, comptime inputs: []const Tensor.Id) InputInfos(inputs.len) {
-            var infos: InputInfos(inputs.len) = undefined;
-            for (inputs, 0..) |input_id, index| infos[index] = graph.tensors[input_id].?;
-            return infos;
-        }
-
         fn foldHomogeneous(
-            comptime graph: SemanticGraph,
-            comptime operation: Elementwise.Operation,
-            comptime output_dtype: @import("../storage/dtype.zig").Dtype,
-            comptime inputs: []const Tensor.Id,
+            graph: SemanticGraph,
+            operation: Elementwise.Operation,
+            output_dtype: @import("../storage/dtype.zig").Dtype,
+            inputs: []const Tensor.Id,
         ) ScalarValue {
+            @setEvalBranchQuota(100_000);
+            _ = output_dtype;
             const input_dtype = graph.tensors[inputs[0]].?.dtype;
             return switch (input_dtype) {
-                inline else => |dtype| blk: {
-                    var params: [inputs.len]dtype.Scalar() = undefined;
-                    for (inputs, 0..) |input_id, index| {
-                        params[index] = graph.tensors[input_id].?.origin.literal.get(dtype);
-                    }
-                    const value = elementwise_operation.evaluateScalar(output_dtype, operation, params);
-                    break :blk ScalarValue.init(output_dtype, value);
+                inline else => |dtype| switch (operation) {
+                    inline else => |op| blk: {
+                        const arity = comptime op.arity();
+                        const dtypes: [arity]@import("../storage/dtype.zig").Dtype = @splat(dtype);
+                        if (comptime !op.acceptsOperands(&dtypes)) unreachable;
+                        const result_dtype = comptime op.inferDtype(&dtypes);
+                        var params: [arity]dtype.Scalar() = undefined;
+                        for (inputs, 0..) |input_id, index| params[index] = graph.tensors[input_id].?.origin.literal.get(dtype);
+                        break :blk ScalarValue.init(result_dtype, elementwise_operation.evaluateScalar(result_dtype, op, params));
+                    },
                 },
             };
         }
 
         fn foldSelect(
-            comptime graph: SemanticGraph,
-            comptime output_dtype: @import("../storage/dtype.zig").Dtype,
-            comptime inputs: []const Tensor.Id,
+            graph: SemanticGraph,
+            output_dtype: @import("../storage/dtype.zig").Dtype,
+            inputs: []const Tensor.Id,
         ) ScalarValue {
             const condition = graph.tensors[inputs[0]].?.origin.literal.get(.bool);
             return switch (output_dtype) {
@@ -612,10 +619,10 @@ pub fn SemanticOptimization(comptime capacity: Graph.Capacity) type {
         }
 
         fn simplifyCompute(
-            comptime graph: SemanticGraph,
-            comptime compute: Semantic.Op.Compute,
-            comptime output: SemanticGraph.TensorInfo,
-            comptime inputs: []const Tensor.Id,
+            graph: SemanticGraph,
+            compute: Semantic.Op.Compute,
+            output: SemanticGraph.TensorInfo,
+            inputs: []const Tensor.Id,
         ) ?Tensor.Id {
             const selected: ?usize = switch (compute) {
                 .add => if (isIntegerZero(graph, inputs[1])) 0 else if (isIntegerZero(graph, inputs[0])) 1 else null,
@@ -632,23 +639,23 @@ pub fn SemanticOptimization(comptime capacity: Graph.Capacity) type {
             return if (sameGeometry(output, graph.tensors[candidate].?)) candidate else null;
         }
 
-        fn literalBool(comptime graph: SemanticGraph, comptime tensor_id: Tensor.Id) ?bool {
+        fn literalBool(graph: SemanticGraph, tensor_id: Tensor.Id) ?bool {
             const info = graph.tensors[tensor_id].?;
             if (info.shape.rank != 0 or info.dtype != .bool or info.origin != .literal) return null;
             return info.origin.literal.get(.bool);
         }
 
-        fn isBoolLiteral(comptime graph: SemanticGraph, comptime tensor_id: Tensor.Id, comptime expected: bool) bool {
+        fn isBoolLiteral(graph: SemanticGraph, tensor_id: Tensor.Id, expected: bool) bool {
             return if (literalBool(graph, tensor_id)) |value| value == expected else false;
         }
 
-        fn isIntegerZero(comptime graph: SemanticGraph, comptime tensor_id: Tensor.Id) bool {
+        fn isIntegerZero(graph: SemanticGraph, tensor_id: Tensor.Id) bool {
             const info = graph.tensors[tensor_id].?;
             if (info.dtype.kind() != .signed_integer and info.dtype.kind() != .unsigned_integer) return false;
             return isNumericZero(graph, tensor_id);
         }
 
-        fn isNumericZero(comptime graph: SemanticGraph, comptime tensor_id: Tensor.Id) bool {
+        fn isNumericZero(graph: SemanticGraph, tensor_id: Tensor.Id) bool {
             const info = graph.tensors[tensor_id].?;
             if (info.shape.rank != 0 or info.origin != .literal or info.dtype.kind() == .boolean) return false;
             return switch (info.dtype) {
@@ -661,7 +668,7 @@ pub fn SemanticOptimization(comptime capacity: Graph.Capacity) type {
             };
         }
 
-        fn isNumericOne(comptime graph: SemanticGraph, comptime tensor_id: Tensor.Id) bool {
+        fn isNumericOne(graph: SemanticGraph, tensor_id: Tensor.Id) bool {
             const info = graph.tensors[tensor_id].?;
             if (info.shape.rank != 0 or info.origin != .literal or info.dtype.kind() == .boolean) return false;
             return switch (info.dtype) {
@@ -675,29 +682,40 @@ pub fn SemanticOptimization(comptime capacity: Graph.Capacity) type {
         }
 
         fn markLive(
-            comptime graph: SemanticGraph,
-            comptime tensor_id: Tensor.Id,
-            live_tensors: *[capacity.max_tensors]bool,
-            live_nodes: *[capacity.max_nodes]bool,
+            graph: SemanticGraph,
+            tensor_id: Tensor.Id,
+            live_tensors: []bool,
+            live_nodes: []bool,
+            pending: []Tensor.Id,
         ) void {
             if (live_tensors[tensor_id]) return;
+            pending[0] = tensor_id;
             live_tensors[tensor_id] = true;
-            const node_id = switch (graph.tensors[tensor_id].?.origin) {
-                .node => |id| id,
-                .source, .literal => return,
-            };
-            live_nodes[node_id] = true;
-            const node = graph.nodes[node_id].?;
-            for (0..node.input_count) |input_index| {
-                markLive(graph, graph.input_refs[node.input_start + input_index].?, live_tensors, live_nodes);
+            var count: usize = 1;
+            while (count != 0) {
+                count -= 1;
+                const id = pending[count];
+                const node_id = switch (graph.tensors[id].?.origin) {
+                    .node => |node| node,
+                    .source, .literal => continue,
+                };
+                live_nodes[node_id] = true;
+                const node = graph.nodes[node_id].?;
+                for (graph.input_refs[node.input_start..][0..node.input_count]) |entry| {
+                    const input = entry.?;
+                    if (live_tensors[input]) continue;
+                    live_tensors[input] = true;
+                    pending[count] = input;
+                    count += 1;
+                }
             }
         }
 
         fn composeProvenance(
-            comptime first: Provenance(capacity),
-            comptime second: Provenance(capacity),
+            first: Provenance(capacity),
+            second: Provenance(capacity),
         ) Provenance(capacity) {
-            var result: Provenance(capacity) = .{};
+            var result: Provenance(capacity) = Memory.init(Provenance(capacity));
             for (first.raw_to_optimized_tensor, 0..) |intermediate, raw_id| {
                 if (intermediate) |id| result.raw_to_optimized_tensor[raw_id] = second.raw_to_optimized_tensor[id];
             }

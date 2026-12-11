@@ -1,3 +1,4 @@
+const Memory = @import("../compiler/memory.zig");
 const std = @import("std");
 const Graph = @import("../core/graph.zig");
 
@@ -14,11 +15,13 @@ pub const Snapshot = struct {
     alignment: usize,
 };
 
-pub fn fromSnapshot(comptime snapshot: Snapshot) type {
+pub fn fromSnapshot(comptime selected: Snapshot) type {
+    const snapshot_value = selected;
     return struct {
-        pub const tensor_regions = snapshot.tensor_regions[0..].*;
-        pub const byte_count = snapshot.byte_count;
-        pub const alignment = snapshot.alignment;
+        pub const snapshot = snapshot_value;
+        pub const tensor_regions = snapshot_value.tensor_regions[0..].*;
+        pub const byte_count = snapshot_value.byte_count;
+        pub const alignment = snapshot_value.alignment;
     };
 }
 
@@ -27,12 +30,17 @@ const FreeSpan = struct {
     len_bytes: usize,
 };
 
-fn ReusePlanner(comptime allocation_capacity: usize) type {
+fn ReusePlanner(comptime allocation_capacity: ?usize) type {
     return struct {
+        pub fn workspace(value: @This()) @This() {
+            var result = value;
+            result.free_spans = Memory.array(FreeSpan, if (allocation_capacity) |n| n + 2 else null, Memory.sizes().max_tensors + 2, undefined);
+            return result;
+        }
         const Self = @This();
         // Two spare entries cover the transient state before adjacent spans
         // are coalesced after a release or split.
-        free_spans: [allocation_capacity + 2]FreeSpan = undefined,
+        free_spans: Memory.Array(FreeSpan, if (allocation_capacity) |n| n + 2 else null) = if (allocation_capacity != null) @splat(undefined) else &.{},
         free_count: usize = 0,
         high_water: usize = 0,
 
@@ -120,7 +128,7 @@ fn ReusePlanner(comptime allocation_capacity: usize) type {
                 const end = @max(planner.free_spans[index].offset + planner.free_spans[index].len_bytes, span.offset + span.len_bytes);
                 planner.free_spans[index].len_bytes = end - planner.free_spans[index].offset;
             } else {
-                if (planner.free_count == planner.free_spans.len) @compileError("memory planner free-span capacity exceeded");
+                if (planner.free_count == planner.free_spans.len) Memory.fail("memory planner free-span capacity exceeded");
                 var cursor = planner.free_count;
                 while (cursor > index) : (cursor -= 1) planner.free_spans[cursor] = planner.free_spans[cursor - 1];
                 planner.free_spans[index] = span;
@@ -148,22 +156,36 @@ fn ReusePlanner(comptime allocation_capacity: usize) type {
 }
 
 pub fn MemoryPlan(
-    comptime capacities: Graph.Capacity,
+    comptime capacities: ?Graph.Capacity,
     comptime g: anytype,
     comptime lifetime_analysis: anytype,
-    comptime SourcePlan: type,
+    SourcePlan: anytype,
     comptime OutputPlan: type,
 ) type {
-    _ = capacities;
-    var memory_plan: [g.tensor_ct]?StorageRegion = @splat(null);
-    var planner: ReusePlanner(g.tensor_ct) = .{};
+    return fromSnapshot(plan(capacities, g, lifetime_analysis, SourcePlan, .{
+        .binding = OutputPlan.output_binding,
+        .root_output_indices = &OutputPlan.root_output_indices,
+    }));
+}
+
+pub fn plan(
+    comptime capacities: ?Graph.Capacity,
+    g: anytype,
+    lifetime_analysis: anytype,
+    SourcePlan: anytype,
+    output_snapshot: @import("output.zig").Snapshot,
+) Snapshot {
+    const size_scope = if (capacities == null) Memory.SizeScope.enter(g.sizes()) else {};
+    defer if (capacities == null) size_scope.leave();
+    var memory_plan: Memory.Array(?StorageRegion, if (capacities) |c| c.max_tensors else null) = Memory.array(?StorageRegion, if (capacities) |c| c.max_tensors else null, Memory.sizes().max_tensors, null);
+    var planner: ReusePlanner(Memory.bound(capacities, "max_tensors")) = Memory.init(ReusePlanner(Memory.bound(capacities, "max_tensors")));
 
     var max_alignment: usize = 1;
-    var eligible: [g.tensor_ct]bool = @splat(false);
-    var starts: [g.node_ct]?usize = @splat(null);
-    var ends: [g.node_ct + 1]?usize = @splat(null);
-    var next_start: [g.tensor_ct]?usize = @splat(null);
-    var next_end: [g.tensor_ct]?usize = @splat(null);
+    var eligible: Memory.Array(bool, if (capacities) |c| c.max_tensors else null) = Memory.array(bool, if (capacities) |c| c.max_tensors else null, Memory.sizes().max_tensors, false);
+    var starts: Memory.Array(?usize, if (capacities) |c| c.max_nodes else null) = Memory.array(?usize, if (capacities) |c| c.max_nodes else null, Memory.sizes().max_nodes, null);
+    var ends: Memory.Array(?usize, if (capacities) |c| c.max_nodes + 1 else null) = Memory.array(?usize, if (capacities) |c| c.max_nodes + 1 else null, Memory.sizes().max_nodes + 1, null);
+    var next_start: Memory.Array(?usize, if (capacities) |c| c.max_tensors else null) = Memory.array(?usize, if (capacities) |c| c.max_tensors else null, Memory.sizes().max_tensors, null);
+    var next_end: Memory.Array(?usize, if (capacities) |c| c.max_tensors else null) = Memory.array(?usize, if (capacities) |c| c.max_tensors else null, Memory.sizes().max_tensors, null);
 
     // Prepend in reverse tensor order so simultaneous events preserve the old
     // ascending-ID allocation and release order, including best-fit ties.
@@ -173,15 +195,15 @@ pub fn MemoryPlan(
             if (!g.materialized[tensor_id]) continue;
         }
         const info = g.tensors[tensor_id].?;
-        if (info.storage_tensor != tensor_id or !SourcePlan.isOwned(info) or OutputPlan.isBoundRoot(tensor_id)) continue;
+        if (info.storage_tensor != tensor_id or !SourcePlan.isOwned(info) or (output_snapshot.root_output_indices[tensor_id] != null)) continue;
         eligible[tensor_id] = true;
         if (info.origin != .node) continue;
         const lifetime = lifetime_analysis.tensor_lifetimes[tensor_id];
-        if (lifetime.begin_node >= g.node_ct) @compileError("allocation begins outside the executable");
+        if (lifetime.begin_node >= g.node_ct) Memory.fail("allocation begins outside the executable");
         next_start[tensor_id] = starts[lifetime.begin_node];
         starts[lifetime.begin_node] = tensor_id;
         if (lifetime.end_node_exclusive) |end| {
-            if (end <= lifetime.begin_node or end > g.node_ct) @compileError("allocation has an invalid lifetime end");
+            if (end <= lifetime.begin_node or end > g.node_ct) Memory.fail("allocation has an invalid lifetime end");
             next_end[tensor_id] = ends[end];
             ends[end] = tensor_id;
         }
@@ -198,7 +220,7 @@ pub fn MemoryPlan(
 
         const lifetime = lifetime_analysis.tensor_lifetimes[tensor_id];
         if (lifetime.end_node_exclusive != null) {
-            @compileError("owned source storage must remain persistent");
+            Memory.fail("owned source storage must remain persistent");
         }
         const dtype = tensor_info.dtype;
         const alignment = dtype.alignment();
@@ -237,18 +259,9 @@ pub fn MemoryPlan(
         }
     }
 
-    const regions = memory_plan;
-    const total_bytes = planner.high_water;
-    const storage_alignment = max_alignment;
-
-    return struct {
-        pub const tensor_regions: [g.tensor_ct]?StorageRegion = regions;
-        pub const byte_count: usize = total_bytes;
-        pub const alignment: usize = storage_alignment;
-        pub const snapshot: Snapshot = .{
-            .tensor_regions = &regions,
-            .byte_count = total_bytes,
-            .alignment = storage_alignment,
-        };
+    return .{
+        .tensor_regions = Memory.copy(?StorageRegion, memory_plan[0..g.tensor_ct]),
+        .byte_count = planner.high_water,
+        .alignment = max_alignment,
     };
 }

@@ -1,4 +1,13 @@
 const std = @import("std");
+pub const frontend = @import("src/root.zig");
+pub const Builder = frontend.Builder;
+pub const Expression = frontend.Expression;
+pub const memory = frontend.memory;
+pub const ext = frontend.ext;
+pub const op_options = frontend.op_options;
+pub const addGraph = @import("src/build/graph.zig").addGraph;
+pub const GraphOptions = @import("src/build/graph.zig").Options;
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -33,16 +42,27 @@ pub fn build(b: *std.Build) void {
     const cli_options = b.addOptions();
     cli_options.addOption([]const u8, "source_root", b.root.joinString(b.allocator, ".") catch @panic("OOM"));
     cli_options.addOption(u32, "abi_version", @import("src/artifact/abi.zig").version);
+    const host_inspect = b.createModule(.{
+        .root_source_file = b.path("src/zgc/core/inspect.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    });
+    const host_zgc = b.addModule("zgc_frontend", .{
+        .root_source_file = b.path("src/root.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "zgc_inspect_impl", .module = host_inspect }},
+    });
     const cli = b.addExecutable(.{
         .name = "zgc",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/cli/main.zig"),
-            .target = target,
+            .target = b.graph.host,
             .optimize = optimize,
-            .link_libc = target.result.os.tag == .linux,
+            .link_libc = b.graph.host.result.os.tag == .linux,
             .imports = &.{
                 .{ .name = "build_options", .module = cli_options.createModule() },
-                .{ .name = "zgc", .module = zgc_mod },
+                .{ .name = "zgc", .module = host_zgc },
             },
         }),
     });
@@ -71,13 +91,10 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{.{ .name = "zgc", .module = zgc_mod }},
     });
-    _ = b.addModule("zgc_zgir_executable", .{
-        .root_source_file = b.path("src/artifact/zgir_executable.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{.{ .name = "zgc", .module = zgc_mod }},
-    });
     b.installFile("bindings/c/zgc_executable.h", "include/zgc_executable.h");
+
+    // Tests and benchmarks are configured only for this repository's own build.
+    if (comptime @import("root").root != @This()) return;
 
     // tests
     const test_embed_params = b.createModule(.{
@@ -85,8 +102,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    // Private module: tests and benchmarks share the public API
-    // and its implementation types without exporting internals to consumers.
+    // Private reference API and implementation types for parity tests.
     const internal_mod = b.createModule(.{
         .root_source_file = b.path("src/internal.zig"),
         .target = target,
@@ -103,17 +119,34 @@ pub fn build(b: *std.Build) void {
 
     test_mod.addImport("zgc_internal", internal_mod);
     test_mod.addImport("embed_params", test_embed_params);
+    inline for (.{
+        .{ "life_graph", "examples/conways-game-of-life/src/life-graph.zig" },
+        .{ "lbm_graph", "examples/fluid-dynamics/src/lbm-graph.zig" },
+        .{ "free_surface_graph", "examples/fluid-dynamics/src/free-surface/graph.zig" },
+        .{ "classifier_graph", "examples/mnist-digit-classifier/src/classifier-graph.zig" },
+        .{ "classifier_params", "examples/mnist-digit-classifier/model_params/params.zig" },
+    }) |entry| {
+        test_mod.addImport(entry[0], b.createModule(.{
+            .root_source_file = b.path(entry[1]),
+            .target = target,
+            .optimize = optimize,
+        }));
+    }
 
     const tests = b.addTest(.{
         .root_module = test_mod,
     });
 
-    const runner_test_executable = b.createModule(.{
-        .root_source_file = b.path("tests/fixtures/runner_model.zig"),
+    var runner_definition = Builder.init(b.allocator);
+    const runner_input = runner_definition.sources(enum(usize) { input }).input(.input, .f32, &.{4});
+    runner_definition.output(runner_definition.relu(runner_input));
+    const runner_graph = @import("src/build/graph.zig").addGraphWith(b, cli, zgc_mod, .{
+        .name = "runner-fixture",
+        .semantic = runner_definition.finish(),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "zgc", .module = zgc_mod }},
     });
+    const runner_test_executable = runner_graph.module;
     const runner_test_module = b.createModule(.{
         .root_source_file = b.path("src/artifact/executable_runner.zig"),
         .target = target,
@@ -145,7 +178,7 @@ pub fn build(b: *std.Build) void {
     const install_docs = b.addInstallDirectory(.{
         .source_dir = docs_object.getEmittedDocs(),
         .install_dir = .prefix,
-        .install_subdir = "web/docs",
+        .install_subdir = "docs/api",
     });
     docs.dependOn(&install_docs.step);
 
@@ -191,21 +224,6 @@ pub fn build(b: *std.Build) void {
     const inspectable_abi_check_object = b.addObject(.{ .name = "zgc-inspectable-abi-check", .root_module = inspectable_abi_check_mod });
     check_inspectable_abi.dependOn(&inspectable_abi_check_object.step);
 
-    const check_zgir_executable = b.step("check-zgir-executable", "Compile the serialized-graph executable module");
-    const check_graph = b.addOptions();
-    check_graph.addOption([]const u8, "source", @embedFile("bindings/tests/fixtures/smoke.zgir"));
-    const zgir_check_mod = b.createModule(.{
-        .root_source_file = b.path("src/artifact/zgir_executable.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{
-            .{ .name = "zgc", .module = zgc_mod },
-            .{ .name = "graph", .module = check_graph.createModule() },
-        },
-    });
-    const zgir_check_object = b.addObject(.{ .name = "zgc-zgir-check", .root_module = zgir_check_mod });
-    check_zgir_executable.dependOn(&zgir_check_object.step);
-
     const check_cli_step = b.step("check-cli", "Compile the CLI without installing it");
     check_cli_step.dependOn(&cli.step);
 
@@ -222,12 +240,49 @@ pub fn build(b: *std.Build) void {
     check_step.dependOn(check_runner);
     check_step.dependOn(check_abi);
     check_step.dependOn(check_inspectable_abi);
-    check_step.dependOn(check_zgir_executable);
 
     const run_mod_tests = b.addRunArtifact(tests);
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&runner_test_exe.step);
+
+    // Verify the runtime-to-comptime boundary in separate compiler processes.
+    // The replay compilation cannot see the original frontend definition.
+    var fixture_definition = Builder.init(b.allocator);
+    const FixtureSources = enum(usize) { input, weights };
+    const fixture_sources = fixture_definition.sources(FixtureSources);
+    const fixture_input = fixture_sources.input(.input, .f32, &.{ 2, 2 });
+    const fixture_weights = fixture_sources.parameter(.weights, .f32, &.{ 2, 2 });
+    const fixture_product = fixture_definition.matmul(fixture_input, fixture_weights);
+    fixture_definition.output(fixture_definition.relu(fixture_definition.add(fixture_product, fixture_definition.scalar(.f32, 1))));
+    fixture_definition.output(fixture_definition.sum(fixture_product, .{ .axes = &.{1} }));
+    fixture_definition.configureSources(FixtureSources, &.{
+        .{ .source = .input, .binding = .bound },
+        .{ .source = .weights, .binding = memory.Source.embed(std.mem.sliceAsBytes(&[_]f32{ 2, 1, 0, 3 })) },
+    });
+    const fixture_graph = @import("src/build/graph.zig").addGraphWith(b, cli, zgc_mod, .{
+        .name = "fixture",
+        .semantic = fixture_definition.finish(),
+        .target = target,
+        .optimize = optimize,
+        .bind_outputs = true,
+        .max_executables = 24,
+        .max_composition_attempts = 64,
+    });
+    const replay_test = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/fixtures/plan_replay.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "zgc", .module = zgc_mod },
+                .{ .name = "executable_zgir", .module = fixture_graph.module },
+            },
+        }),
+    });
+    const executable_zgir_test = b.step("test-executable-zgir", "Export and independently materialize executable ZGIR");
+    executable_zgir_test.dependOn(&b.addRunArtifact(replay_test).step);
+    test_step.dependOn(executable_zgir_test);
 
     const python = b.option(
         []const u8,
@@ -235,12 +290,36 @@ pub fn build(b: *std.Build) void {
         "Python interpreter for bindings tests",
     ) orelse "python3";
 
+    const timing_test = b.addSystemCommand(&.{ python, "tests/cli_timing.py" });
+    timing_test.addArtifactArg(cli);
+    const timing_test_step = b.step("test-cli-timing", "Check compiler stage timings and artifact output");
+    timing_test_step.dependOn(&timing_test.step);
+    test_step.dependOn(timing_test_step);
+
     const bindings_smoke = b.addSystemCommand(
         &.{ python, "bindings/tests/smoke.py" },
     );
     bindings_smoke.addArtifactArg(cli);
-    const bindings_test_step = b.step("test-bindings", "Compile and exercise the C ABI and Python runtime");
+    const bindings_test_step = b.step("test-bindings", "Exercise C, Python, and JavaScript/TypeScript bindings");
     bindings_test_step.dependOn(&bindings_smoke.step);
+
+    const js_build = b.addSystemCommand(&.{ "npm", "run", "build" });
+    js_build.setCwd(b.path("bindings/js"));
+    const js_smoke = b.addSystemCommand(&.{"node"});
+    js_smoke.addFileArg(b.path("bindings/js/test/smoke.mjs"));
+    js_smoke.step.dependOn(&js_build.step);
+    inline for (.{ false, true }) |bound_outputs| {
+        const wasm = b.addRunArtifact(cli);
+        wasm.addArg("compile");
+        wasm.addFileArg(b.path("bindings/tests/fixtures/smoke.zgir"));
+        wasm.addArgs(&.{ "--target", "wasm32-freestanding", "-o" });
+        const artifact = wasm.addOutputFileArg(if (bound_outputs) "bound.wasm" else "owned.wasm");
+        if (bound_outputs) wasm.addArg("--bind-outputs");
+        js_smoke.addFileArg(artifact);
+    }
+    const js_test_step = b.step("test-js-bindings", "Exercise the WASM JavaScript/TypeScript runtime");
+    js_test_step.dependOn(&js_smoke.step);
+    bindings_test_step.dependOn(js_test_step);
 
     // benchmarks
     const benchmark_name = b.option([]const u8, "benchmark", "Specialized graph benchmark to run") orelse "dense";
@@ -251,7 +330,6 @@ pub fn build(b: *std.Build) void {
     const benchmark_warmup_ms = b.option(usize, "warmup_ms", "Duration of the automatic untimed warmup") orelse 2_000;
     const benchmark_target = b.option([]const u8, "optimization_target", "Executable selection: balanced, memory, fast, or small") orelse "balanced";
     const benchmark_frontier_index = b.option(usize, "frontier_index", "Force this zero-based retained executable index") orelse std.math.maxInt(usize);
-    const benchmark_show_frontier = b.option(bool, "show_frontier", "Print costs for every retained executable") orelse false;
     const benchmark_results_file = b.option([]const u8, "out", "Append benchmark records to a JSON index file") orelse "";
 
     const benchmark_options = b.addOptions();
@@ -262,42 +340,9 @@ pub fn build(b: *std.Build) void {
     benchmark_options.addOption(usize, "warmup_ms", benchmark_warmup_ms);
     benchmark_options.addOption([]const u8, "optimization_target", benchmark_target);
     benchmark_options.addOption(usize, "frontier_index", benchmark_frontier_index);
-    benchmark_options.addOption(bool, "show_frontier", benchmark_show_frontier);
     benchmark_options.addOption([]const u8, "results_file", benchmark_results_file);
     const benchmark_options_module = benchmark_options.createModule();
-    const benchmark_selection = b.createModule(.{
-        .root_source_file = b.path("benchmarks/selection.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{
-            .{ .name = "zgc_internal", .module = internal_mod },
-            .{ .name = "build_options", .module = benchmark_options_module },
-        },
-    });
-
-    const benchmark_source = if (std.mem.eql(u8, benchmark_name, "contraction"))
-        "benchmarks/workloads/contraction.zig"
-    else if (std.mem.eql(u8, benchmark_name, "reduction"))
-        "benchmarks/workloads/reduction.zig"
-    else if (std.mem.eql(u8, benchmark_name, "fusion"))
-        "benchmarks/workloads/fusion.zig"
-    else if (std.mem.eql(u8, benchmark_name, "dense"))
-        "benchmarks/workloads/dense.zig"
-    else if (std.mem.eql(u8, benchmark_name, "lbm"))
-        "benchmarks/workloads/lbm.zig"
-    else if (std.mem.eql(u8, benchmark_name, "conway"))
-        "benchmarks/workloads/conway.zig"
-    else
-        @panic("unknown benchmark; expected contraction, reduction, fusion, dense, lbm, or conway");
-    const benchmark_case = b.createModule(.{
-        .root_source_file = b.path(benchmark_source),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{
-            .{ .name = "zgc_internal", .module = internal_mod },
-            .{ .name = "benchmark_selection", .module = benchmark_selection },
-        },
-    });
+    const benchmark_case = benchmarkCase(b, cli, zgc_mod, target, optimize, benchmark_name, benchmark_target, benchmark_frontier_index);
 
     const benchmark_exe = b.addExecutable(.{
         .name = "zgc-benchmark",
@@ -305,8 +350,8 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("benchmarks/main.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = target.result.os.tag == .macos,
             .imports = &.{
-                .{ .name = "zgc_internal", .module = internal_mod },
                 .{ .name = "build_options", .module = benchmark_options_module },
                 .{ .name = "benchmark_case", .module = benchmark_case },
             },
@@ -320,23 +365,15 @@ pub fn build(b: *std.Build) void {
     const benchmark_suite = b.step("benchmark-suite", "Build and run all benchmark workloads sequentially");
     var previous_workload_run: ?*std.Build.Step = null;
     inline for (.{ "contraction", "reduction", "fusion", "dense", "lbm", "conway" }) |name| {
-        const workload = b.createModule(.{
-            .root_source_file = b.path("benchmarks/workloads/" ++ name ++ ".zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "zgc_internal", .module = internal_mod },
-                .{ .name = "benchmark_selection", .module = benchmark_selection },
-            },
-        });
+        const workload = benchmarkCase(b, cli, zgc_mod, target, optimize, name, benchmark_target, benchmark_frontier_index);
         const workload_exe = b.addExecutable(.{
             .name = "zgc-benchmark-check-" ++ name,
             .root_module = b.createModule(.{
                 .root_source_file = b.path("benchmarks/main.zig"),
                 .target = target,
                 .optimize = optimize,
+                .link_libc = target.result.os.tag == .macos,
                 .imports = &.{
-                    .{ .name = "zgc_internal", .module = internal_mod },
                     .{ .name = "build_options", .module = benchmark_options_module },
                     .{ .name = "benchmark_case", .module = workload },
                 },
@@ -350,4 +387,40 @@ pub fn build(b: *std.Build) void {
     }
     benchmark_suite.dependOn(previous_workload_run.?);
     check_step.dependOn(check_workloads);
+}
+
+fn benchmarkCase(
+    b: *std.Build,
+    compiler: *std.Build.Step.Compile,
+    backend: *std.Build.Module,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.Optimize,
+    name: []const u8,
+    selection: []const u8,
+    frontier_index: usize,
+) *std.Build.Module {
+    var builder = Builder.init(b.allocator);
+    @import("src/build/benchmark_graphs.zig").define(name, &builder);
+    const graph = @import("src/build/graph.zig").addGraphWith(b, compiler, backend, .{
+        .name = b.fmt("benchmark-{s}", .{name}),
+        .semantic = builder.finish(),
+        .target = target,
+        .optimize = optimize,
+        .selection_target = std.meta.stringToEnum(@FieldType(GraphOptions, "selection_target"), selection) orelse
+            @panic("optimization_target must be balanced, memory, fast, or small"),
+        .frontier_index = if (frontier_index == std.math.maxInt(usize)) null else frontier_index,
+    });
+    return b.createModule(.{
+        .root_source_file = b.path(b.fmt("benchmarks/workloads/{s}.zig", .{name})),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "compiled_model", .module = graph.module },
+            .{ .name = "benchmark_dimensions", .module = b.createModule(.{
+                .root_source_file = b.path("src/build/benchmark_dimensions.zig"),
+                .target = target,
+                .optimize = optimize,
+            }) },
+        },
+    });
 }

@@ -1,3 +1,4 @@
+const Memory = @import("../memory.zig");
 const Set = @import("../node_set.zig").Set;
 const std = @import("std");
 const Graph = @import("../../core/graph.zig");
@@ -12,14 +13,14 @@ pub const RemapRegime = enum {
     composed,
 };
 
-pub fn RemapCandidate(comptime node_count: usize) type {
+pub fn RemapCandidate(comptime node_count: ?usize) type {
     return struct {
         regime: RemapRegime,
         regions: RemapSelection(node_count),
     };
 }
 
-pub fn RemapCandidates(comptime node_count: usize) type {
+pub fn RemapCandidates(comptime node_count: ?usize) type {
     return struct {
         values: [2]?RemapCandidate(node_count) = .{ null, null },
         count: usize = 0,
@@ -31,15 +32,21 @@ pub fn RemapCandidates(comptime node_count: usize) type {
     };
 }
 
-pub fn RemapSelection(comptime node_count: usize) type {
+pub fn RemapSelection(comptime node_count: ?usize) type {
     return struct {
-        groups: [node_count]?*const RemapGroup(node_count) = @splat(null),
-        node_region: [node_count]?usize = @splat(null),
+        pub fn workspace(value: @This()) @This() {
+            var result = value;
+            result.groups = Memory.array(?*const RemapGroup(node_count), node_count, Memory.sizes().max_nodes, null);
+            result.node_region = Memory.array(?usize, node_count, Memory.sizes().max_nodes, null);
+            return result;
+        }
+        groups: Memory.Array(?*const RemapGroup(node_count), node_count) = if ((node_count) != null) @splat(null) else &.{},
+        node_region: Memory.Array(?usize, node_count) = if ((node_count) != null) @splat(null) else &.{},
         region_count: usize = 0,
     };
 }
 
-pub fn RemapGroup(comptime node_count: usize) type {
+pub fn RemapGroup(comptime node_count: ?usize) type {
     return struct {
         root_node: usize,
         traffic_saved_bytes: u128 = 0,
@@ -52,15 +59,15 @@ pub fn RemapGroup(comptime node_count: usize) type {
 
 /// Discover optional regions of shifts and concatenations whose static index
 /// transforms can be lowered into one segmented transfer program.
-pub fn RemapAnalysis(comptime capacity: Graph.Capacity) type {
+pub fn RemapAnalysis(comptime capacity: ?Graph.Capacity) type {
     return struct {
         const SemanticGraph = Graph.Graph(capacity, Semantic.Op);
         const GraphFacts = Facts(capacity);
-        const Result = RemapCandidates(capacity.max_nodes);
+        const Result = RemapCandidates(Memory.bound(capacity, "max_nodes"));
 
-        pub fn analyze(comptime graph: SemanticGraph, comptime facts: GraphFacts) Result {
-            var candidates: Result = .{};
-            candidates.add(.{ .regime = .direct, .regions = .{} });
+        pub fn analyze(graph: SemanticGraph, facts: GraphFacts) Result {
+            var candidates: Result = Memory.init(Result);
+            candidates.add(.{ .regime = .direct, .regions = .workspace(.{}) });
             const selection = discover(graph, facts);
             if (selection.region_count != 0) {
                 candidates.add(.{ .regime = .composed, .regions = selection });
@@ -68,15 +75,15 @@ pub fn RemapAnalysis(comptime capacity: Graph.Capacity) type {
             return candidates;
         }
 
-        fn discover(comptime graph: SemanticGraph, comptime facts: GraphFacts) RemapSelection(capacity.max_nodes) {
-            var selection: RemapSelection(capacity.max_nodes) = .{};
+        fn discover(graph: SemanticGraph, facts: GraphFacts) RemapSelection(Memory.bound(capacity, "max_nodes")) {
+            var selection: RemapSelection(Memory.bound(capacity, "max_nodes")) = Memory.init(RemapSelection(Memory.bound(capacity, "max_nodes")));
             var topo_index = graph.node_ct;
             while (topo_index > 0) {
                 topo_index -= 1;
                 const node_id = facts.dependencies.topological_order[topo_index];
                 if (!isRemapNode(graph, facts, node_id) or hasComposableConsumer(graph, facts, node_id)) continue;
                 const region_id = selection.region_count;
-                var group: RemapGroup(capacity.max_nodes) = .{ .root_node = node_id };
+                var group: RemapGroup(Memory.bound(capacity, "max_nodes")) = .{ .root_node = node_id };
                 includeNode(graph, facts, node_id, &group);
                 group.segment_count = segmentCount(graph, &facts, &group, graph.nodes[node_id].?.result);
                 var internal_nodes = group.nodes.iterator();
@@ -84,7 +91,7 @@ pub fn RemapAnalysis(comptime capacity: Graph.Capacity) type {
                     if (included != group.root_node) group.traffic_saved_bytes += facts.tensor_bytes[graph.nodes[included].?.result] * 2;
                 }
                 const frozen = group;
-                selection.groups[region_id] = &frozen;
+                selection.groups[region_id] = Memory.freeze(frozen);
                 var members = selection.groups[region_id].?.nodes.iterator();
                 while (members.next()) |included_node| selection.node_region[included_node] = region_id;
                 selection.region_count += 1;
@@ -93,10 +100,10 @@ pub fn RemapAnalysis(comptime capacity: Graph.Capacity) type {
         }
 
         fn includeNode(
-            comptime graph: SemanticGraph,
-            comptime facts: GraphFacts,
-            comptime node_id: usize,
-            group: *RemapGroup(capacity.max_nodes),
+            graph: SemanticGraph,
+            facts: GraphFacts,
+            node_id: usize,
+            group: *RemapGroup(Memory.bound(capacity, "max_nodes")),
         ) void {
             if (group.nodes.isSet(node_id)) return;
             group.nodes.set(node_id);
@@ -120,7 +127,7 @@ pub fn RemapAnalysis(comptime capacity: Graph.Capacity) type {
             }
         }
 
-        fn segmentCount(comptime graph: SemanticGraph, comptime facts: *const GraphFacts, comptime group: *const RemapGroup(capacity.max_nodes), comptime tensor_id: usize) usize {
+        fn segmentCount(graph: SemanticGraph, facts: *const GraphFacts, group: *const RemapGroup(Memory.bound(capacity, "max_nodes")), tensor_id: usize) usize {
             const producer_id = switch (graph.tensors[tensor_id].?.origin) {
                 .node => |id| id,
                 .source, .literal => return 1,
@@ -156,7 +163,7 @@ pub fn RemapAnalysis(comptime capacity: Graph.Capacity) type {
                                 .reflect => .reflect,
                                 .redirect => .constant,
                             };
-                            iteration_count *= ShiftCoordinates.runs(output.shape.at(axis), iteration.offsets[offset_axis], boundary).count;
+                            iteration_count *= ShiftCoordinates.runCount(output.shape.at(axis), iteration.offsets[offset_axis], boundary);
                             offset_axis += 1;
                         }
                         count += iteration_count;
@@ -167,7 +174,7 @@ pub fn RemapAnalysis(comptime capacity: Graph.Capacity) type {
             };
         }
 
-        fn hasComposableConsumer(comptime graph: SemanticGraph, comptime facts: GraphFacts, comptime node_id: usize) bool {
+        fn hasComposableConsumer(graph: SemanticGraph, facts: GraphFacts, node_id: usize) bool {
             const tensor_id = graph.nodes[node_id].?.result;
             if (facts.use_counts[tensor_id] != 1 or facts.is_output[tensor_id]) return false;
             for (facts.dependencies.consumersOf(tensor_id)) |edge| {
@@ -184,7 +191,7 @@ pub fn RemapAnalysis(comptime capacity: Graph.Capacity) type {
             return false;
         }
 
-        fn isRemapNode(comptime graph: SemanticGraph, comptime facts: GraphFacts, comptime node_id: usize) bool {
+        fn isRemapNode(graph: SemanticGraph, facts: GraphFacts, node_id: usize) bool {
             return switch (graph.nodes[node_id].?.op) {
                 .compute => |compute| switch (compute) {
                     .shift, .concat => facts.coordinates.node_mapping[node_id] != null,

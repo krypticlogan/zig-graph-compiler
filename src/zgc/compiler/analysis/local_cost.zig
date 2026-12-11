@@ -1,3 +1,4 @@
+const Memory = @import("../memory.zig");
 const std = @import("std");
 const Contraction = @import("../planning/contraction.zig");
 const Graph = @import("../../core/graph.zig");
@@ -12,8 +13,8 @@ pub const Estimate = struct {
 /// Cheap partial estimate used before executable lowering. It counts only
 /// traffic removed by internalized tensors and the work change of an explicit
 /// contraction policy. Final candidate costs still use the executable plan.
-pub fn estimate(comptime capacity: Graph.Capacity, comptime graph: anytype, representation: anytype) Estimate {
-    var result: Estimate = .{};
+pub fn estimate(comptime capacity: ?Graph.Capacity, graph: anytype, representation: anytype) Estimate {
+    var result: Estimate = Memory.init(Estimate);
     for (0..graph.node_ct) |node_id| {
         const node = graph.nodes[node_id].?;
         if (representation.fusion_regions.node_region[node_id]) |region| {

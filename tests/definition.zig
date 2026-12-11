@@ -109,7 +109,7 @@ test "concrete builder derives finished definition storage and rank" {
     try std.testing.expectEqual(@as(usize, 0), definition.nodes.len);
     try std.testing.expectEqual(@as(usize, 1), definition.tensors.len);
     try std.testing.expectEqual(@as(usize, 1), definition.outputs.len);
-    try std.testing.expectEqualSlices(usize, &.{ 1, 1, 1, 1, 1, 1, 1, 1, 2 }, definition.tensors[0].value.shape.slice());
+    try std.testing.expectEqualSlices(usize, &.{ 1, 1, 1, 1, 1, 1, 1, 1, 2 }, definition.tensors[0].shape.slice());
 }
 
 const matmul_model = model: {
@@ -250,9 +250,9 @@ test "scalar and full definitions retain immutable literal geometry" {
         break :blk builder.finish();
     };
 
-    try std.testing.expectEqualSlices(usize, &.{}, definition.tensors[0].value.shape.slice());
+    try std.testing.expectEqualSlices(usize, &.{}, definition.tensors[0].shape.slice());
     try std.testing.expectEqual(@as(usize, 0), @typeInfo(@TypeOf(definition).Source).@"enum".field_names.len);
-    try std.testing.expectEqualSlices(usize, &.{ 2, 3 }, definition.tensors[2].value.shape.slice());
+    try std.testing.expectEqualSlices(usize, &.{ 2, 3 }, definition.tensors[2].shape.slice());
     switch (definition.tensors[0].origin) {
         .literal => |value| try std.testing.expectEqual(@as(f32, 2.5), value.get(.f32)),
         else => return error.TestUnexpectedResult,
@@ -324,8 +324,8 @@ test "primitive builders infer every math and predicate operation without model 
         break :blk builder.finish();
     };
 
-    try std.testing.expectEqual(zgc.memory.Dtype.f32, definition.tensors[definition.tensor_count - 1].value.dtype);
-    try std.testing.expectEqualSlices(usize, &.{ 2, 3 }, definition.tensors[definition.tensor_count - 1].value.shape.slice());
+    try std.testing.expectEqual(zgc.memory.Dtype.f32, definition.tensors[definition.tensor_count - 1].dtype);
+    try std.testing.expectEqualSlices(usize, &.{ 2, 3 }, definition.tensors[definition.tensor_count - 1].shape.slice());
 }
 
 test "fluent expressions reproduce the direct semantic graph" {

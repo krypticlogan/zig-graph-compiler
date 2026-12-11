@@ -1,5 +1,7 @@
+const Memory = @import("../memory.zig");
 const Set = @import("../node_set.zig").Set;
 const std = @import("std");
+const Structural = @import("../../ir/structural.zig");
 const Graph = @import("../../core/graph.zig");
 const Semantic = @import("../../operations/semantic.zig");
 const Tensor = @import("../../core/tensor.zig");
@@ -15,7 +17,7 @@ pub const LayoutRegime = enum {
 };
 
 /// A physical layout condition advertised by an implementation candidate.
-pub fn LayoutRequirement(comptime max_rank: usize) type {
+pub fn LayoutRequirement(comptime max_rank: ?usize) type {
     return struct {
         tensor: Tensor.Id,
         layout: ?Tensor.Layout(max_rank) = null,
@@ -24,38 +26,45 @@ pub fn LayoutRequirement(comptime max_rank: usize) type {
 }
 
 /// The physical representation produced by an implementation candidate.
-pub fn LayoutResult(comptime max_rank: usize) type {
+pub fn LayoutResult(comptime max_rank: ?usize) type {
     return struct {
         tensor: Tensor.Id,
         layout: Tensor.Layout(max_rank),
     };
 }
 
-pub fn LayoutGroup(comptime capacity: Graph.Capacity) type {
+pub fn LayoutGroup(comptime capacity: ?Graph.Capacity) type {
     return struct {
         anchor_tensor: Tensor.Id,
-        tensors: Set(capacity.max_tensors) = .{},
+        tensors: Set(Memory.bound(capacity, "max_tensors")) = .{},
         tensor_count: usize = 0,
     };
 }
 
-pub fn LayoutSelection(comptime capacity: Graph.Capacity) type {
+pub fn LayoutSelection(comptime capacity: ?Graph.Capacity) type {
     return struct {
-        results: [capacity.max_tensors]?LayoutResult(capacity.max_rank) = @splat(null),
-        tensor_region: [capacity.max_tensors]?usize = @splat(null),
-        groups: [capacity.max_tensors]?*const LayoutGroup(capacity) = @splat(null),
+        pub fn workspace(value: @This()) @This() {
+            var result = value;
+            result.results = Memory.array(?LayoutResult(Memory.rank(capacity)), if (capacity) |c| c.max_tensors else null, Memory.sizes().max_tensors, null);
+            result.tensor_region = Memory.array(?usize, if (capacity) |c| c.max_tensors else null, Memory.sizes().max_tensors, null);
+            result.groups = Memory.array(?*const LayoutGroup(capacity), if (capacity) |c| c.max_tensors else null, Memory.sizes().max_tensors, null);
+            return result;
+        }
+        results: Memory.Array(?LayoutResult(Memory.rank(capacity)), if (capacity) |c| c.max_tensors else null) = if (capacity != null) @splat(null) else &.{},
+        tensor_region: Memory.Array(?usize, if (capacity) |c| c.max_tensors else null) = if (capacity != null) @splat(null) else &.{},
+        groups: Memory.Array(?*const LayoutGroup(capacity), if (capacity) |c| c.max_tensors else null) = if (capacity != null) @splat(null) else &.{},
         region_count: usize = 0,
     };
 }
 
-pub fn LayoutCandidate(comptime capacity: Graph.Capacity) type {
+pub fn LayoutCandidate(comptime capacity: ?Graph.Capacity) type {
     return struct {
         regime: LayoutRegime,
         regions: LayoutSelection(capacity),
     };
 }
 
-pub fn LayoutCandidates(comptime capacity: Graph.Capacity) type {
+pub fn LayoutCandidates(comptime capacity: ?Graph.Capacity) type {
     return struct {
         values: [3]?LayoutCandidate(capacity) = @splat(null),
         count: usize = 0,
@@ -67,14 +76,14 @@ pub fn LayoutCandidates(comptime capacity: Graph.Capacity) type {
     };
 }
 
-pub fn LayoutAnalysis(comptime capacity: Graph.Capacity) type {
+pub fn LayoutAnalysis(comptime capacity: ?Graph.Capacity) type {
     return struct {
         const SemanticGraph = Graph.Graph(capacity, Semantic.Op);
         const Analysis = Facts(capacity);
 
-        pub fn analyze(comptime semantic_graph: SemanticGraph, comptime analysis: Analysis) LayoutCandidates(capacity) {
-            var candidates: LayoutCandidates(capacity) = .{};
-            candidates.add(.{ .regime = .canonical, .regions = .{} });
+        pub fn analyze(semantic_graph: SemanticGraph, analysis: Analysis) LayoutCandidates(capacity) {
+            var candidates: LayoutCandidates(capacity) = Memory.init(LayoutCandidates(capacity));
+            candidates.add(.{ .regime = .canonical, .regions = .workspace(.{}) });
             const propagated = propagate(semantic_graph, analysis, true);
             const selection = partitionChanges(semantic_graph, propagated);
             if (selection.region_count != 0) {
@@ -82,30 +91,30 @@ pub fn LayoutAnalysis(comptime capacity: Graph.Capacity) type {
             }
             const unpacked = propagate(semantic_graph, analysis, false);
             const unpacked_selection = partitionChanges(semantic_graph, unpacked);
-            if (unpacked_selection.region_count != 0 and !std.meta.eql(unpacked_selection.results, selection.results)) {
+            if (unpacked_selection.region_count != 0 and !Structural.equal(unpacked_selection.results, selection.results)) {
                 candidates.add(.{ .regime = .unpacked, .regions = unpacked_selection });
             }
             return candidates;
         }
 
         pub fn applySelection(
-            comptime semantic_graph: SemanticGraph,
-            comptime selection: LayoutSelection(capacity),
+            semantic_graph: SemanticGraph,
+            selection: LayoutSelection(capacity),
         ) SemanticGraph {
             if (selection.region_count == 0) return semantic_graph;
-            var graph = semantic_graph;
+            var graph = semantic_graph.clone();
             for (selection.results[0..semantic_graph.tensor_ct], 0..) |maybe_result, tensor_id| {
                 if (maybe_result) |result| {
-                    if (result.tensor != tensor_id) @compileError("layout result is stored under the wrong tensor identity");
+                    if (result.tensor != tensor_id) Memory.fail("layout result is stored under the wrong tensor identity");
                     graph.tensors[tensor_id].?.layout = result.layout;
                 }
             }
             return graph;
         }
 
-        fn partitionChanges(comptime canonical: SemanticGraph, comptime propagated: SemanticGraph) LayoutSelection(capacity) {
-            var selection: LayoutSelection(capacity) = .{};
-            var changed: [capacity.max_tensors]bool = @splat(false);
+        fn partitionChanges(canonical: SemanticGraph, propagated: SemanticGraph) LayoutSelection(capacity) {
+            var selection: LayoutSelection(capacity) = Memory.init(LayoutSelection(capacity));
+            var changed: Memory.Array(bool, if (capacity) |c| c.max_tensors else null) = Memory.array(bool, if (capacity) |c| c.max_tensors else null, Memory.sizes().max_tensors, false);
             for (0..canonical.tensor_ct) |tensor_id| {
                 const canonical_info = canonical.tensors[tensor_id].?;
                 const propagated_info = propagated.tensors[tensor_id].?;
@@ -118,8 +127,8 @@ pub fn LayoutAnalysis(comptime capacity: Graph.Capacity) type {
                 }
             }
 
-            var groups: [capacity.max_tensors]?LayoutGroup(capacity) = @splat(null);
-            var storage_region: [capacity.max_tensors]?usize = @splat(null);
+            var groups: Memory.Array(?LayoutGroup(capacity), if (capacity) |c| c.max_tensors else null) = Memory.array(?LayoutGroup(capacity), if (capacity) |c| c.max_tensors else null, Memory.sizes().max_tensors, null);
+            var storage_region: Memory.Array(?usize, if (capacity) |c| c.max_tensors else null) = Memory.array(?usize, if (capacity) |c| c.max_tensors else null, Memory.sizes().max_tensors, null);
             for (0..canonical.tensor_ct) |tensor_id| {
                 if (!changed[tensor_id]) continue;
                 const storage_tensor = propagated.tensors[tensor_id].?.storage_tensor;
@@ -137,7 +146,7 @@ pub fn LayoutAnalysis(comptime capacity: Graph.Capacity) type {
             }
             for (0..selection.region_count) |region_id| {
                 const frozen = groups[region_id].?;
-                selection.groups[region_id] = &frozen;
+                selection.groups[region_id] = Memory.freeze(frozen);
             }
             return selection;
         }
@@ -147,12 +156,12 @@ pub fn LayoutAnalysis(comptime capacity: Graph.Capacity) type {
                 std.mem.eql(isize, lhs.layout.strides[0..lhs.shape.rank], rhs.layout.strides[0..rhs.shape.rank]);
         }
 
-        fn propagate(comptime raw: SemanticGraph, comptime analysis: Analysis, comptime pack_weights: bool) SemanticGraph {
+        fn propagate(raw: SemanticGraph, analysis: Analysis, pack_weights: bool) SemanticGraph {
             var graph: SemanticGraph = .init();
 
             for (0..raw.tensor_ct) |tensor_id| {
                 const inserted = graph.insertTensor(raw.tensors[tensor_id].?);
-                if (inserted != tensor_id) @compileError("optimization changed tensor order");
+                if (inserted != tensor_id) Memory.fail("optimization changed tensor order");
             }
             for (0..raw.sources.len) |source_index| {
                 if (raw.sources[source_index]) |source| graph.insertSource(source_index, source);
@@ -167,12 +176,12 @@ pub fn LayoutAnalysis(comptime capacity: Graph.Capacity) type {
 
                 switch (node.op) {
                     .view => |view| blk: {
-                        const InputInfos = [node.input_count]SemanticGraph.TensorInfo;
-                        var inputs: InputInfos = undefined;
-                        inline for (0..node.input_count) |input_index| {
+                        const InputInfos = Memory.Array(SemanticGraph.TensorInfo, if (capacity) |c| c.max_input_refs else null);
+                        var inputs: InputInfos = Memory.array(SemanticGraph.TensorInfo, Memory.bound(capacity, "max_input_refs"), node.input_count, undefined);
+                        for (0..node.input_count) |input_index| {
                             inputs[input_index] = graph.tensors[input_ids[input_index].?].?;
                         }
-                        const inferred = layout_ops.infer(view, &inputs, result.shape, capacity.max_rank);
+                        const inferred = layout_ops.infer(view, inputs[0..node.input_count], result.shape, Memory.rank(capacity));
                         result.shape = inferred.shape;
                         result.layout = inferred.layout;
                         result.storage_tensor = inferred.storage_tensor;
@@ -191,7 +200,7 @@ pub fn LayoutAnalysis(comptime capacity: Graph.Capacity) type {
             for (0..raw.node_ct) |node_id| {
                 const node = raw.nodes[node_id].?;
                 const input_ids = raw.input_refs[node.input_start..][0..node.input_count];
-                inline for (0..node.input_count) |input_index| graph.insertRef(input_ids[input_index].?);
+                for (0..node.input_count) |input_index| graph.insertRef(input_ids[input_index].?);
                 graph.insertNode(.{
                     .op = node.op,
                     .input_start = graph.input_ref_ct - node.input_count,
@@ -205,13 +214,13 @@ pub fn LayoutAnalysis(comptime capacity: Graph.Capacity) type {
         }
 
         fn computeLayout(
-            comptime op: Semantic.Op.Compute,
+            op: Semantic.Op.Compute,
             graph: *SemanticGraph,
-            comptime input_ids: []const ?Tensor.Id,
-            shape: Tensor.Shape(capacity.max_rank),
-            comptime analysis: Analysis,
-            comptime pack_weights: bool,
-        ) Tensor.Layout(capacity.max_rank) {
+            input_ids: []const ?Tensor.Id,
+            shape: Tensor.Shape(Memory.rank(capacity)),
+            analysis: Analysis,
+            pack_weights: bool,
+        ) Tensor.Layout(Memory.rank(capacity)) {
             return switch (op) {
                 .matmul => matmul.selectOutputLayout(capacity, graph, input_ids[0].?, input_ids[1].?, shape, analysis, pack_weights),
                 .where => preserveBatchLayout(graph, input_ids[1].?, shape),
@@ -222,9 +231,9 @@ pub fn LayoutAnalysis(comptime capacity: Graph.Capacity) type {
 
         fn preserveBatchLayout(
             graph: *const SemanticGraph,
-            comptime input_id: Tensor.Id,
-            output_shape: Tensor.Shape(capacity.max_rank),
-        ) Tensor.Layout(capacity.max_rank) {
+            input_id: Tensor.Id,
+            output_shape: Tensor.Shape(Memory.rank(capacity)),
+        ) Tensor.Layout(Memory.rank(capacity)) {
             const input = graph.tensors[input_id].?;
             if (output_shape.rank == 2 and
                 input.shape.rank == 2 and
@@ -238,7 +247,8 @@ pub fn LayoutAnalysis(comptime capacity: Graph.Capacity) type {
             return .contiguous(output_shape);
         }
 
-        fn isBatchLayout(info: Tensor.Info(capacity.max_rank)) bool {
+        fn isBatchLayout(info: Tensor.Info(Memory.rank(capacity))) bool {
+            if (comptime capacity != null and capacity.?.max_rank < 2) return false;
             return info.shape.rank == 2 and
                 info.layout.offset == 0 and
                 info.layout.strides[0] == 1 and

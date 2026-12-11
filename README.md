@@ -1,43 +1,25 @@
 # Zig Graph Compiler
 
-ZGC is an **ahead-of-time tensor graph compiler** written in Zig that generates statically planned, allocation-free runtimes.
+ZGC is an ahead-of-time tensor graph compiler written in Zig. Frontends produce
+semantic ZGIR; the compiler validates and optimizes it, selects kernels and
+layouts, and plans storage. Zig specializes the selected executable ZGIR into
+a Zig module, shared library, static library, executable, or WebAssembly module.
 
-Using Zig's `comptime`,
-a graph architecture is defined,
-lowered and optimized to a fixed execution graph,
-assigned an inline memory plan,
-and emitted as a specialized type all before the real program ever executes.
+Generated runtimes execute a fixed program with reusable storage. They do not
+interpret graphs or allocate during execution. Shapes and layouts are fixed for
+each artifact; input values can change between runs.
 
-Compiled executables are validated and contain specialized execution logic directly, eliminating runtime graph interpretation.
-Graph traversal, tensor ranks, shapes, dtypes, layouts,
-and kernel selection are compile-time-known.
+ZGC and its CLI are version **0.2.0** and require **Zig 0.17.1**.
+See the [changelog](CHANGELOG.md) for changes since the last release.
 
-The project requires Zig 0.17.0.
+## Examples
 
-## What's it for?
+- [Conway's Game of Life](examples/conways-game-of-life/README.md)
+- [MNIST digit classifier](examples/mnist-digit-classifier/README.md)
+- [Fluid dynamics](examples/fluid-dynamics/README.md)
 
-Any statically defined numerical pipeline. This includes, but is not limited to:
- 
-- Inference on dense neural network graphs
-- Iterative mathematical solvers (physics simulations)
-- Audio analysis (digital signal processing)
-- Image analysis
-- Cellular automata or other rule-based simulations
-
-Specialized for:
-
-- High visibility and control
-- Cross-compilation (thanks Zig)
-- Entirely static execution
-- No runtime graph interpretation or graph-level operation dispatch
-
-ZGC provides a common static graph representation for these workloads; passing optimization off to the compiler instead of handwriting these pipelines.
-
-In selected benchmarks, ZGC-generated executables perform close to equivalent handwritten Zig implementations. Performance varies with graph structure, selected execution plan, and hardware.
-Examples exist in the [examples](examples/) directory.  
-Check them out and build locally if you prefer to see it in action.
-
-## ZGC in action
+Run the fluid or Conway application with `zig build run -Doptimize=ReleaseFast`
+from its directory. The MNIST application uses `zig build demo`.
 
 ### Conway's Game of Life
 
@@ -47,329 +29,231 @@ https://github.com/user-attachments/assets/4764d198-9650-4db1-b541-27d46fec85e2
 
 https://github.com/user-attachments/assets/1c3cbe07-377e-42a5-aab2-9fd6ec340f38
 
-## Installation & usage
+## Build a Zig application
 
-In a Zig project directory:
+Add the package:
 
-```bash
-zig fetch --save git+https://github.com/krypticlogan/zig-graph-compiler
+```sh
+zig fetch --save git+https://github.com/krypticlogan/zgc
 ```
 
-Add to your build.zig and add the ZGC module as an import to your own:
-
-```zig
-const zgc_dep = b.dependency("zgc", .{
-    .target = target,
-    .optimize = optimize,
-});
-const zgc_mod = zgc_dep.module("zgc");
-
-exe.root_module.addImport("zgc", zgc_mod);
-```
-
-Import normally.
-
-### Defining a model
-
-> [!Note]
-> ZGC is under active development. Public APIs and compiled-model contracts should be expected to
-> change before a stable release.
-
-`DefinitionBuilder` is the public model-building surface. Source keys and tensor
-values are concrete types.
+In `build.zig`, construct the graph with ordinary build-time code and pass its
+completed semantic ZGIR to `addGraph`. Larger graphs can live in imported Zig
+files.
 
 ```zig
 const std = @import("std");
 const zgc = @import("zgc");
 
-const Sources = enum(usize) { input, weights }; // user-defined source keys
-const Definition = zgc.DefinitionBuilder;
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+    const dependency = b.dependency("zgc", .{
+        .target = target,
+        .optimize = optimize,
+    });
 
-fn define(builder: *Definition) void { // complete graph architecture is defined here
+    var builder = zgc.Builder.init(b.allocator);
+    const Sources = enum(usize) { input, weights };
     const sources = builder.sources(Sources);
     const input = sources.input(.input, .f32, &.{ 4, 8 });
     const weights = sources.parameter(.weights, .f32, &.{ 8, 16 });
-    builder.output(
-        builder.relu(
-            builder.matmul(input, weights)
-        )
-    );
+    builder.output(builder.relu(builder.matmul(input, weights)));
+
+    const graph = zgc.addGraph(b, dependency, .{
+        .name = "model",
+        .semantic = builder.finish(),
+        .target = target,
+        .optimize = optimize,
+    });
+    const app = b.addExecutable(.{
+        .name = "app",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "model", .module = graph.module }},
+        }),
+    });
+    b.installArtifact(app);
 }
+```
 
-const definition = blk: {
-    var builder = Definition.init();
-    define(&builder);
-    break :blk builder.finish();
-};
+The builder uses allocator-backed collections. Graph sizes, shapes, axes, and
+operation attributes can be computed while the build runner executes. Its
+allocator must outlive the completed document. Source enum types and the dtype
+argument of typed scalar constructors remain Zig type parameters.
 
-const MyExecutable = definition.executable(); // graph is lowered to a specialized Zig type
+`addGraph` writes semantic ZGIR, invokes the compiler on the build host, and
+provides a module specialized for the application's target. Zig's build cache
+tracks the semantic contents, compiler, options, and outputs.
+
+In `src/main.zig`, use the generated executable:
+
+```zig
+const std = @import("std");
+const Executable = @import("model").Executable;
 
 pub fn main() !void {
-    var runtime = MyExecutable.Runtime.init();
+    const runtime = try std.heap.page_allocator.create(Executable.Runtime);
+    defer std.heap.page_allocator.destroy(runtime);
+    runtime.* = .init();
 
-    const input_values: [4 * 8]f32 = @splat(1);
-    const weight_values: [8 * 16]f32 = @splat(0.25);
-    try runtime.copyInput(.input, &input_values);
-    try runtime.copySource(.weights, &weight_values);
+    const input: [4 * 8]f32 = @splat(1);
+    const weights: [8 * 16]f32 = @splat(0.25);
+    try runtime.copyInput(.input, &input);
+    try runtime.copySource(.weights, &weights);
     runtime.run();
-
-    const output = runtime.outputView(0);
-    std.debug.print("shape={any} data={any}\n", .{ output.shape, output.storage });
+    std.debug.print("{any}\n", .{runtime.outputView(0).storage});
 }
 ```
 
-## Executable selection
+Runtime storage is inline in `Executable.Runtime`. Small instances can live on
+the stack; allocate large instances in caller-owned heap or static storage.
 
-`executableWith` chooses from the compiler's retained executable frontier at
-compile time. The default target is `balanced`:
+Graph functions may live in existing model files. A function such as
+`pub fn define(builder: anytype) void` can be called from `build.zig` and by the
+CLI's Zig frontend. `zgc.frontend` exposes the frontend API to typed build helpers.
 
-```zig
-const FastExecutable = definition.executableWith(.{ .target = .fast });
-const MemoryExecutable = definition.executableWith(.{ .target = .memory });
-const SmallExecutable = definition.executableWith(.{ .target = .small });
-const ForcedExecutable = definition.executableWith(.{ .frontier_index = 0 });
+## Compiler commands
+
+Build the CLI and add `zig-out/bin` to `PATH`:
+
+```sh
+zig build -Doptimize=ReleaseFast
+zgc --version
+zgc compile model.zgir --artifact shared -o model.dylib --time
 ```
 
-`fast` minimizes estimated runtime work  
-`memory` minimizes planned peak model buffer space  
-`small` minimizes estimated generated-code units  
-`balanced` combines runtime, peak memory, and code-size ratios with a 3:1:1 weighting
+Use `.so` on Linux and `.dll` on Windows. The pipeline stages are available
+separately:
 
-These are compile-time estimates; `small` does not measure the linked binary.
-An explicit `frontier_index` overrides the target and fails compilation if the
-index is outside the retained frontier. Inspect
-`Executable.executable_candidate_frontier` and
-`Executable.selected_executable_candidate_index` to choose an index. The frontier
-retains distinct implementations for explicit selection, including some that
-lose on every current cost metric, and holds at most 16 candidates. Source
-bindings can be supplied in the same options value with `.sources = &.{...}`.
-
-## CLI and beyond Zig
-
-ZGC provides tooling for compilation, inspection, and runtimes outside of Zig.
-
-To install the CLI, first run `zig build -Doptimize=ReleaseFast` from the project root. This will install the CLI executable titled `zgc` to zig-out.
-Finally, add the directory containing `zgc` to your system PATH and invoke the CLI with `zgc`.
-The CLI provides:
-
-| Instruction                              | Description                                                                            |
-| ---------------------------------------- | -------------------------------------------------------------------------------------- |
-| `compile <.zgir or graph.zig> <options>` | Compile graph definitions to a target artifact. Options for output and compilation.    |
-| `time <executable-library> <options>`    | Time a compiled & lowered runtime. Options to configure timing and output.             |
-| `inspect <executable-library> <options>` | Inspect artifacts (artifact provided must be compiled using the `--inspectable` flag). |
-| `cache <options>`                        | Inspect configured cache path or clear it.                                             |
-
-Python bindings exist for both executable building (`zgc-compiler`) and runtimes (`zgc-runtime`).
-Separate Python libraries are maintained, but the compiler module depends on the runtime module.    
-Use `zgc-compiler` to build graphs in Python, just as you would in Zig. Use `zgc-runtime` to load and execute them.  
-Use pip to install either Python package:  
-`pip install zgc-runtime` -- install just the runtime, for pre-compiled binaries  
-`pip install zgc-compiler` -- installs both the runtime and compilation mechanisms  
-
-A C ABI is provided for runtime loading of executables in languages besides Zig.  
-
-ZGIR (.zgir) is ZGC's serialized graph representation, allowing external frontends to compile graphs through the same backend as native Zig definitions. Read more about it here ([ZGIR](docs/zgir.md)).  
-Other languages can integrate with ZGC by translating their graph definitions into ZGIR and compiling those representations through the CLI.
-
-## Features
-
-- Front-facing `DefinitionBuilder` with enum-indexed sources composes graphs.
-- Fluent expressions chain operations from `builder.expr(value)`.
-- Arbitrary composite expression functions can be applied with typed arguments for reusable graph-level operations.
-- `definition.executable()` constructs, validates, and lowers
-  the definition to a complete executable type with a runtime.
-- Reusable, lifetime-planned runtime memory.
-- Multiple graph inputs, parameters, constants, and outputs.
-- Source-free scalar literals and zero-stride filled tensors.
-- `f32`, `f16`, `i8`, and strict boolean tensor dtypes.
-- Unary math, arithmetic, comparison, logical, selection, matmul, reduction,
-  softmax, and concatenation primitives.
-- Explicit copy and row-major contiguous materialization.
-- Transpose, permutation, reshape, flatten, squeeze, unsqueeze, and static slicing view operations.
-- Trailing-axis broadcasting for binary arithmetic and compile-time single- or multi-axis reductions.
-- SIMD fast paths for contiguous kernels and generic strided traversal.
-- Graph-level fusion and traversal planning across compatible operations.
-- Compile-time layout and execution-plan selection.
-- Search-based compilation pipeline, and explicit control over executable selection.
-- Retained executable plans that can be selected for lowering at compile-time.
-- Core-backed extensions and abstractions like `nn` and `img`.
-- Operation and generated-model benchmarks, plus standalone example packages.
-- Lean binaries and first-class inspection for any compiled tensor graph.
-- C ABI for using pre-compiled models external to Zig.
-- Reusable Python bindings that dynamically load any compatible model artifact.
-- CLI tooling for graph compilation, executable inspection, and cache management.
-
-See [development state](docs/development-state.md) for precise limitations and
-[architecture](docs/architecture.md) for the compilation pipeline.
-
-## Advanced usage
-
-### Domain extensions _(in development)_
-
-#### Neural-network layers
-
-`zgc.ext.nn` composes higher-level layers through `DefinitionBuilder`
-
-```zig
-const Dense = zgc.ext.nn.Dense(Sources);
-const Classifier = zgc.ext.nn.Sequential(&[_]Dense{
-    .{ .weights = .w1, .bias = .b1, .output_size = 16, .activation = .relu },
-    .{ .weights = .w2, .bias = .b2, .output_size = 10, .activation = .softmax },
-});
-
-const input = builder.input(.input, .f32, &.{ batch_size, input_size });
-builder.output(Classifier.apply(builder, input));
+```sh
+zgc extract model.zig -o model.semantic.zgir
+zgc optimize model.semantic.zgir -o model.executable.zgir.zig
+zgc emit model.executable.zgir.zig --artifact shared -o model.dylib
 ```
 
-Dense weights use logical `[input, output]` storage by default. Set
-`.weight_layout = .output_input` for sources stored as `[output, input]`; the
-layer adds an aliasing transpose before matmul.
+A Zig input exports `pub fn define(builder: *zgc.Builder) void`, or an equivalent
+generic function. Extraction compiles and executes that frontend. When the build
+runner constructs the document directly, `addGraph` starts with the completed
+semantic ZGIR. Python and textual `.zgir` inputs also enter the common semantic
+validation, analysis, and optimization pipeline.
 
-#### Image-processing pipelines
+`optimize` runs graph analysis, search, scheduling, liveness, and memory planning
+inside the compiler process. `emit` consumes one selected executable ZGIR;
+backend specialization does not repeat graph optimization.
 
-`zgc.ext.img.Dimensions` defines channel-first or channel-last rank-4 shapes,
-and `zgc.ext.img.input` declares a core graph input with that convention.
+`--time` separates extraction, optimization, emission, and total elapsed time.
+See [compiler commands](docs/compiler.md) for artifact targets, search controls,
+and build options.
 
-### Source storage
+## Selection and storage
 
-Sources use runtime-owned storage by default. Runtime inputs can be copied into
-that storage with `copyInput`, while owned parameters and constants use the
-typed `copySource` API shown above.
+Choose the selection objective with `.selection_target` in `addGraph`, or
+`--selection-target balanced|fast|memory|small` in the CLI. Candidate-count
+limits make selection reproducible; `--search-time` bounds optional search.
+`.frontier_index` or `--frontier-index` explicitly selects a retained candidate.
 
-Parameters and constants may instead be embedded directly into the program:
-
-```zig
-const EmbeddedExecutable = definition.executableWith(.{ .sources = &.{
-    .{ .source = .weights, .binding = zgc.memory.Source.embed(@embedFile("weights.bin")) },
-} });
-```
-
-The required byte length is derived from the source tensor's compile-time dtype
-and shape and checked during compilation.
-
-`Source.embed` accepts raw logical
-row-major, native-endian tensor data and packs it at compile time when lowering
-selects another physical layout.
-
-`Source.embedPacked` accepts bytes already in the layout reported by `Executable.Runtime.sourceLayout`.
-
-Embedded values remain read-only and do not receive a region in the runtime's
-mutable memory plan.
-
-Inputs can also borrow caller-owned runtime storage without a copy:
+Sources use owned storage by default. After declaring sources and before
+`finish()`, configure bound inputs or embedded parameters:
 
 ```zig
-const BorrowingExecutable = definition.executableWith(.{ .sources = &.{
+builder.configureSources(Sources, &.{
     .{ .source = .input, .binding = zgc.memory.Source.bound },
-    .{ .source = .weights, .binding = zgc.memory.Source.embed(@embedFile("weights.bin")) },
-} });
-
-var runtime = BorrowingExecutable.Runtime.init();
-try runtime.bindInput(.input, runtime_values);
-runtime.run();
-```
-
-The bound slice must:
-
-- use the physical order reported by `BorrowingExecutable.Runtime.sourceLayout(.input)`
-- remain alive and unchanged while `run()` is executing.
-
-It may be updated or rebound between runs. `copyInput` accepts logical
-row-major values and packs them when lowering selects another layout.
-
-Unspecified sources use runtime-owned storage, so `definition.executable()` is
-equivalent to an all-owned source plan.
-
-Outputs can borrow caller-owned writable storage as a group:
-
-```zig
-const Executable = definition.executableWith(.{
-    .outputs = zgc.memory.Output.bound,
+    .{ .source = .weights, .binding = zgc.memory.Source.embed(weights_bytes) },
 });
-var runtime = Executable.Runtime.init();
-try runtime.bindOutput(0, output_values);
-runtime.run();
 ```
 
-Every output must be bound before `run()` in this mode. Input binding is
-independent. Bound output buffers use the compiled physical layout reported by
-`Executable.Runtime.outputLayout(index)` and may be rebound between runs.
-Outputs must have distinct computed storage roots; use `copy` or `contiguous`
-to materialize an aliasing output first.
+Use `Runtime.bindInput` for bound inputs and `copyInput` / `copySource` for owned
+sources. Copied data uses logical row-major order. Bound data uses the physical
+layout reported by `Runtime.sourceLayout` and must remain valid during execution.
+Embedded parameter bytes are copied into the semantic document and included as
+read-only artifact data.
 
-## Contributing
+Set `.bind_outputs = true` in `addGraph`, or use `--bind-outputs`, to write
+outputs to caller-owned buffers. Bind every output before `run()`; query
+`Runtime.outputLayout` for its physical layout.
 
-### Build and test
+## Operations and extensions
 
-Run the entire test suite and check the build.
+Supported dtypes are `f32`, `f16`, `i8`, `i32`, `u8`, and `bool`.
+Operations include scalar and filled tensors, broadcast arithmetic and
+predicates, matmul, reductions, softmax, concatenation, copies, padding,
+shifts, overlapping windows, and structural views.
+
+`builder.expr(value)` provides fluent operations. Custom expression functions
+accept `zgc.Expr` and can be called through `expression.apply(function, args)`.
+`zgc.ext.nn.Dense` and `Sequential` construct neural-network layers;
+`zgc.ext.img` supplies image input conventions.
+
+See [operation semantics](docs/operations.md) and
+[design constraints](docs/design-constraints.md) for shape and storage contracts.
+
+## C, Python, and JavaScript/TypeScript
+
+Artifacts expose C ABI version 2. Applications can load them independently of
+the graph frontend or compiler.
 
 ```sh
-zig build test
-zig build check
+pip install zgc-compiler
+# For loading saved artifacts only:
+pip install zgc-runtime
 ```
 
-The test suite contains important invariants for regression tracking and numerical validation.  
-New operations or graph-level intermediates should be tested and verified.
+The Python compiler constructs semantic graphs and invokes `zgc`; the Python
+runtime loads compatible shared libraries. The JS/TS runtime loads WebAssembly
+artifacts. See [artifact and binding usage](docs/executables.md) and the
+[JS/TS runtime](bindings/js/README.md).
 
-### Benchmarks
-
-The library provides benchmarks at 2 levels.
-
-As a part of the ZGC build system the benchmark step is retained as a way to track ZGC implementations versus handwritten equivalents.
-Additionally, it serves as the timing and performance check for compiler-level regressions.
-
-To use it, run `zig build benchmark -Dbenchmark=<workload> -Doptimize=ReleaseFast` from the ZGC root.
-
-To benchmark pre-compiled executables, use the `zgc time` interface.
+## Tests and benchmarks
 
 ```sh
-zgc compile graph.zgir -O ReleaseFast --time -o graph.dylib
-zgc time graph.dylib
+zig build test -Doptimize=ReleaseSafe
+zig build check -Doptimize=ReleaseSafe
+npm ci --prefix bindings/js
+zig build test-bindings -Doptimize=ReleaseSafe
 ```
 
-Append timing records to a JSON file:
+The compiler parity tests retain a private static reference implementation.
+Applications and benchmarks compile semantic ZGIR through the compiler.
 
-```sh
-zgc time graph.dylib --out benchmarks/results.json
-```
+### Benchmark results for 2026-12-06
 
-See the [benchmark workloads](benchmarks/README.md) for retained reference
-graphs and timing notes.
+- **Target** · Native x86_64 macOS, `skylake` CPU model, `ReleaseFast`.
+- **Environment** · Intel Core i5-8279U at 2.40 GHz, 8 GiB RAM, macOS 15.7.4
+  (24G517), Zig 0.17.1.
+- **Run settings** · Balanced selection, 30 samples per implementation,
+  2-second warmup, and a 250 ms sample calibration target.
 
-### AI Usage
-This project is AI-assisted and LLMs have been used in this codebase to generate documentation, test implementations, and largely as a discussion and unblocking tool. Any AI-generated code is reviewed and revised before being treated as solved.  
-Any and all contributions should be human-reviewed at some level.
+Mean execution latency in microseconds per invocation. Ratios above 1× favor
+ZGC. Each dense invocation runs a batch of 32 inferences.
 
-## Repository layout
+| Workload                  | ZGC (µs) | Direct Zig (µs) | Direct / ZGC |
+| ------------------------- | -------: | --------------: | -----------: |
+| Contraction 64×64×64      |   23.623 |         122.961 |       5.205× |
+| Reduction 256×256         |   19.827 |         136.567 |       6.888× |
+| Fusion 256×256            |   10.990 |          66.739 |       6.073× |
+| Dense 128–64–10, batch 32 |   29.161 |         133.180 |       4.567× |
+| LBM D2Q9 180×320          | 1639.964 |        1360.158 |       0.829× |
+| Conway 120×88             |   53.106 |          32.838 |       0.618× |
 
-| Path                  | Purpose                                                                                            |
-| --------------------- | -------------------------------------------------------------------------------------------------- |
-| `src/zgc/frontend/`   | Public definition types and the typed graph-building surface                                       |
-| `src/zgc/compiler/`   | Construction, validation, analysis, optimization, planning, scheduling, and executable search      |
-| `src/zgc/core/`       | Graph, tensor/view, model, and inspection structures                                               |
-| `src/zgc/execution/`  | Executable programs, kernel plans, and dispatch                                                    |
-| `src/zgc/operations/` | Semantic operation definitions and reusable operation-family descriptors                           |
-| `src/zgc/kernels/`    | Elementwise, reduction, contraction, layout, and special kernels                                   |
-| `src/zgc/storage/`    | Dtypes, source policies, and memory planning                                                       |
-| `src/cli/`            | Executable-specific command-line entry points                                                      |
-| `src/artifact/`       | Generated-model artifact entry points                                                              |
-| `src/extensions/`     | Optional domain abstractions exported through `zgc.ext.nn` and `zgc.ext.img`                       |
-| `bindings/`           | Reusable host-language bindings for generated model artifacts                                      |
-| `tests/`              | Compile-time graph, runtime model, validation, view, and kernel coverage                           |
-| `benchmarks/`         | Reference graph workloads and direct implementations                                               |
-| `examples/`           | Standalone model definitions, interactive applications, inspection, and artifact analysis          |
-| `playground/`         | Standalone scratch package for graph construction, execution, testing, inspection, and disassembly |
-| `docs/`               | Architecture, design constraints, capabilities, and limitations                                    |
+The contraction baseline uses a handwritten Zig loop. Tuned GEMM kernels are
+outside the scope of this comparison.
+
+This snapshot used a ZGC 0.2.0 working tree based on `3f8855e`. [Full benchmark report](benchmarks/results-2026-12-06.md)
+· [Raw results](benchmarks/results-2026-12-06.json)
+
+Use the [benchmark commands](benchmarks/README.md) to run the current suite.
 
 ## Documentation
 
-- [Documentation index](docs/README.md)
-- [Architecture and compilation pipeline](docs/architecture.md)
-- [Design constraints](docs/design-constraints.md)
+- [Compiler commands and build integration](docs/compiler.md)
+- [Architecture](docs/architecture.md)
+- [Semantic ZGIR syntax](docs/zgir.md)
+- [Artifacts and bindings](docs/executables.md)
 - [Executable inspection](docs/inspection.md)
-- [Generated model artifacts](docs/executables.md)
+- [Compilation timings](docs/compile-diagnostics.md)
 - [Development state](docs/development-state.md)
-- [MNIST digit classifier](examples/mnist-digit-classifier/README.md)
-- [Conway's Game of Life](examples/conways-game-of-life/README.md)
-- [Graph playground](playground/README.md)
-- [Benchmarks](benchmarks/README.md)
+
+ZGC is under active development, and public APIs may change before 1.0.

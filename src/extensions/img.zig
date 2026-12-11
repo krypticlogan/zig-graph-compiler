@@ -1,6 +1,5 @@
 const Dtype = @import("../zgc/storage/dtype.zig").Dtype;
-const DefinitionBuilder = @import("../zgc/frontend/definition.zig").DefinitionBuilder;
-const Value = @import("../zgc/frontend/definition.zig").Value;
+const Memory = @import("../zgc/compiler/memory.zig");
 
 pub const Layout = enum {
     channels_last,
@@ -14,13 +13,13 @@ pub const Dimensions = struct {
     channels: usize,
     layout: Layout = .channels_last,
 
-    pub fn shape(comptime dimensions: Dimensions) [4]usize {
+    pub fn shape(dimensions: Dimensions) [4]usize {
         if (dimensions.batch == 0 or
             dimensions.height == 0 or
             dimensions.width == 0 or
             dimensions.channels == 0)
         {
-            @compileError("zgc.ext.img dimensions must be greater than zero");
+            Memory.fail("zgc.ext.img dimensions must be greater than zero");
         }
         return switch (dimensions.layout) {
             .channels_last => .{
@@ -41,12 +40,12 @@ pub const Dimensions = struct {
 
 /// Declares a rank-4 image input using the selected channel convention.
 pub fn input(
-    builder: *DefinitionBuilder,
+    builder: anytype,
     comptime SourceKey: type,
-    comptime source_key: SourceKey,
+    source_key: SourceKey,
     comptime dtype: Dtype,
-    comptime dimensions: Dimensions,
-) Value {
+    dimensions: Dimensions,
+) @TypeOf(builder.*).ValueType {
     const image_shape = dimensions.shape();
     return builder.sources(SourceKey).input(source_key, dtype, &image_shape);
 }

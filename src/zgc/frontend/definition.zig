@@ -1,3 +1,4 @@
+//! Static reference frontend used by private compiler parity tests.
 const std = @import("std");
 const Dtype = @import("../storage/dtype.zig").Dtype;
 const ScalarValue = @import("../storage/dtype.zig").ScalarValue;
@@ -5,81 +6,19 @@ const op_module = @import("../operations/semantic.zig");
 const Op = op_module.Op;
 const SourceStorage = @import("../storage/source.zig");
 const Tensor = @import("../core/tensor.zig");
-const Expr = @import("expressive.zig");
+const TensorInfo = @import("../ir/semantic_definition.zig").TensorInfo;
+const Expr = @import("expressive.zig").Expression(DefinitionBuilder, Value);
 const ChunkedBuffer = @import("chunked_buffer.zig");
 const EmptySourceKey = enum(noreturn) {};
 pub const SerializedSourceKey = enum(usize) { _ };
 
-/// Axes omitted with `null` reduce the entire tensor. Reduced dimensions are
-/// removed unless `keep_dims` retains them as singleton dimensions.
-pub const ReductionOptions = struct {
-    /// Axes to reduce. `null` reduces every axis.
-    axes: ?[]const i8 = null,
-    /// Preserve reduced axes as extent-one dimensions.
-    keep_dims: bool = false,
-};
+pub const ReductionOptions = @import("options.zig").ReductionOptions;
+pub const FlattenOptions = @import("options.zig").FlattenOptions;
+pub const SliceOptions = @import("options.zig").SliceOptions;
+pub const PadOptions = @import("options.zig").PadOptions;
+pub const WindowOptions = @import("options.zig").WindowOptions;
 
-pub const FlattenOptions = struct {
-    /// First axis in the inclusive flattened range.
-    start_axis: i8 = 0,
-    /// Last axis in the inclusive flattened range.
-    end_axis: i8 = -1,
-};
-
-pub const SliceOptions = struct {
-    /// Axis containing the selected range.
-    axis: i8,
-    /// Inclusive range start.
-    start: usize = 0,
-    /// Exclusive range end. `null` selects through the axis extent.
-    end: ?usize = null,
-    /// Positive distance between selected elements.
-    step: usize = 1,
-};
-
-pub const PadOptions = struct {
-    /// Padding width before each input axis.
-    before: []const usize,
-    /// Padding width after each input axis.
-    after: []const usize,
-};
-
-pub const WindowOptions = struct {
-    /// Window extent over each selected trailing axis.
-    sizes: []const usize,
-    /// Step between adjacent window origins. Defaults to one per axis.
-    strides: ?[]const usize = null,
-    /// Spacing between elements within each window. Defaults to one per axis.
-    dilations: ?[]const usize = null,
-};
-
-/// Tensor shape description for graph construction. The shape is immutable.
-pub const Shape = struct {
-    rank: usize,
-    dims: []const usize,
-
-    pub fn init(comptime dims: []const usize) Shape {
-        for (dims) |extent| {
-            if (extent == 0) @compileError("tensor dimensions must be greater than zero");
-        }
-        const owned_dims = dims[0..dims.len].*;
-        return .{ .rank = dims.len, .dims = &owned_dims };
-    }
-
-    pub fn slice(self: Shape) []const usize {
-        return self.dims;
-    }
-
-    pub fn at(self: Shape, axis: usize) usize {
-        return self.dims[axis];
-    }
-
-    pub fn elementCount(self: Shape) usize {
-        var count: usize = 1;
-        for (self.dims) |extent| count *= extent;
-        return count;
-    }
-};
+pub const Shape = @import("../ir/semantic_definition.zig").Shape;
 
 /// Tensor value type for graph construction. The value is immutable.
 pub const Value = struct {
@@ -88,12 +27,7 @@ pub const Value = struct {
     shape: Shape,
 };
 
-pub const Node = struct {
-    op: Op,
-    input_start: usize,
-    input_count: usize,
-    result: Tensor.Id,
-};
+pub const Node = @import("../ir/semantic_definition.zig").Node;
 
 pub const TensorRecord = struct {
     value: Value,
@@ -101,7 +35,7 @@ pub const TensorRecord = struct {
     source_kind: ?Tensor.Source.Kind = null,
 };
 
-/// Compile-time graph definition. Compile it with `executable()` or `executableWith()`.
+/// Exact-sized semantic ZGIR constants produced by the Zig frontend.
 pub fn Definition(
     comptime SourceKey: type,
     comptime node_count: usize,
@@ -114,6 +48,14 @@ pub fn Definition(
     return struct {
         const Self = @This();
         pub const max_rank = rank_capacity;
+        pub const bounds: @import("../core/graph.zig").Capacity = .{
+            .max_nodes = node_count,
+            .max_tensors = tensor_count,
+            .max_input_refs = input_ref_count,
+            .max_outputs = output_count,
+            .max_rank = rank_capacity,
+            .max_sources = source_name_count,
+        };
         pub const Source = SourceKey;
         pub const SourceOverride = struct {
             /// Source enum tag whose default ownership policy is replaced.
@@ -133,7 +75,8 @@ pub fn Definition(
         };
 
         nodes: [node_count]Node,
-        tensors: [tensor_count]TensorRecord,
+        tensors: [tensor_count]TensorInfo,
+        sources: [source_name_count]?Tensor.Source,
         input_refs: [input_ref_count]Tensor.Id,
         outputs: [output_count]Tensor.Id,
         source_names: [source_name_count][:0]const u8,
@@ -149,7 +92,7 @@ pub fn Definition(
 
         /// Compile with source overrides and executable selection preferences.
         pub fn executableWith(comptime definition: Self, comptime options: ExecutableOptions) type {
-            return @import("../compiler/root.zig").executable(
+            return @import("../compiler/reference.zig").executable(
                 Self,
                 definition,
                 options.sources,
@@ -165,6 +108,7 @@ pub fn Definition(
 /// Concrete graph builder with chunked comptime storage and exact-sized output.
 pub const DefinitionBuilder = struct {
     const Self = @This();
+    pub const ValueType = Value;
     /// Logical maximum for each collection; storage grows in small chunks.
     pub const max_size = ChunkedBuffer.max_size;
     pub const ShiftBoundary = union(enum) {
@@ -667,13 +611,26 @@ pub const DefinitionBuilder = struct {
             self.rank_capacity,
             self.source_names.len,
         );
-        return Result{
+        @setEvalBranchQuota(1_000_000 + self.tensors.len * 1_000 + self.input_refs.len * 100);
+        var result: Result = .{
             .nodes = self.nodes.toArray(),
-            .tensors = tensors,
+            .tensors = undefined,
+            .sources = @splat(null),
             .input_refs = self.input_refs.toArray(),
             .outputs = self.outputs.toArray(),
             .source_names = self.source_names[0..self.source_names.len].*,
         };
+        for (tensors, 0..) |record, id| {
+            const shape = record.value.shape;
+            result.tensors[id] = .{
+                .dtype = record.value.dtype,
+                .shape = shape,
+                .origin = record.origin,
+            };
+            if (record.origin == .source)
+                result.sources[record.origin.source] = .{ .kind = record.source_kind.?, .tensor = id };
+        }
+        return result;
     }
 
     fn sourceKey(comptime self: *const Self) type {

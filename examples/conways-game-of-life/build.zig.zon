@@ -2,7 +2,7 @@
     .name = .conways_game_of_life,
     .version = "0.0.0",
     .fingerprint = 0x10bae8cba2fd00a6, // Changing this has security and trust implications.
-    .minimum_zig_version = "0.17.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .zgc = .{
             .path = "../..",

@@ -1,4 +1,6 @@
+const Memory = @import("../memory.zig");
 const std = @import("std");
+const Structural = @import("../../ir/structural.zig");
 const Graph = @import("../../core/graph.zig");
 const Semantic = @import("../../operations/semantic.zig");
 const ShiftCoordinates = @import("../../operations/coordinates.zig");
@@ -10,86 +12,23 @@ const Expression = @import("../optimization/fusion/expression.zig");
 const ExpressionProgram = Expression.Program;
 
 /// Concrete execution choice for a logical map-family region.
-pub const Plan = struct {
-    region: Region.Map,
-    strategy: Strategy,
+pub const Plan = @import("../../ir/kernel.zig").Map;
 
-    pub const Strategy = union(enum) {
-        traversal: TraversalPlan,
-        segmented: SegmentedPlan,
-        loop: LoopPlan,
-    };
-
-    pub const TraversalPlan = struct {
-        axis_order: []const u8,
-        traversal: Traversal,
-        vector_axis: ?u8,
-        vector_width: usize,
-        unroll: usize = 1,
-    };
-
-    pub const Traversal = enum { contiguous, strided };
-
-    /// A fixed loop over one tensor axis. The kernel traverses the remaining
-    /// domain once, evaluates the producer at each source position, and sends
-    /// every iteration directly to its final destination.
-    pub const LoopPlan = struct {
-        axis: u8,
-        iterations: []const Iteration,
-        value: ExpressionProgram.ValueRef,
-        vector_width: usize = 1,
-
-        pub const Iteration = struct {
-            offsets: []const isize,
-            boundary: Boundary,
-        };
-
-        pub const Boundary = union(enum) {
-            wrap,
-            redirect: usize,
-        };
-    };
-
-    /// Physical transfer program selected for a map region whose body is a
-    /// pure data movement. Geometry is fixed during lowering.
-    pub const SegmentedPlan = struct {
-        segments: []const Segment,
-        vector_width: usize = 1,
-
-        pub const max_rank = 64;
-
-        pub const Segment = struct {
-            input: usize,
-            rank: u8,
-            extents: [max_rank]usize = @splat(0),
-            source_offset: usize,
-            source_strides: [max_rank]isize = @splat(0),
-            destination_offset: usize,
-            destination_strides: [max_rank]isize = @splat(0),
-            expression_value: ?ExpressionProgram.ValueRef = null,
-            expression_rank: u8 = 0,
-            expression_shape: [max_rank]usize = @splat(0),
-            expression_offset: usize = 0,
-            expression_strides: [max_rank]isize = @splat(0),
-
-            pub fn elementCount(comptime segment: Segment) usize {
-                var count: usize = 1;
-                for (segment.extents[0..segment.rank]) |extent| count *= extent;
-                return count;
-            }
-        };
-    };
+pub const Planned = struct {
+    input_ids: []const usize,
+    output_ids: []const usize,
+    kernel_plan: Plan,
 };
 
-pub fn Planner(comptime capacity: Graph.Capacity) type {
+pub fn Planner(comptime capacity: ?Graph.Capacity) type {
     return struct {
-        const FusionRegions = Analysis.FusionSelection(capacity.max_nodes);
-        const RemapRegions = Analysis.RemapSelection(capacity.max_nodes);
+        const FusionRegions = Analysis.FusionSelection(Memory.bound(capacity, "max_nodes"));
+        const RemapRegions = Analysis.RemapSelection(Memory.bound(capacity, "max_nodes"));
         const GraphFacts = *const Analysis.Facts(capacity);
-        pub const SinkSelection = [capacity.max_nodes]bool;
+        pub const SinkSelection = Memory.Array(bool, if (capacity) |c| c.max_nodes else null);
 
-        pub fn selectSinks(comptime graph: anytype, comptime facts: GraphFacts, comptime fusion_regions: FusionRegions, comptime remap_regions: RemapRegions) SinkSelection {
-            var selected: SinkSelection = @splat(false);
+        pub fn selectSinks(graph: anytype, facts: GraphFacts, fusion_regions: FusionRegions, remap_regions: RemapRegions) SinkSelection {
+            var selected: SinkSelection = Memory.array(bool, Memory.bound(capacity, "max_nodes"), graph.node_ct, false);
             for (fusion_regions.map_storage[0..fusion_regions.map_count]) |entry| {
                 const group = entry.?;
                 selected[group.root_node] = canSink(graph, facts, group, remap_regions);
@@ -97,7 +36,7 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
             return selected;
         }
 
-        pub fn canSink(comptime graph: anytype, comptime facts: GraphFacts, comptime group: anytype, comptime remap_regions: RemapRegions) bool {
+        pub fn canSink(graph: anytype, facts: GraphFacts, group: anytype, remap_regions: RemapRegions) bool {
             const root_tensor = graph.nodes[group.root_node].?.result;
             const root = graph.tensors[root_tensor].?;
             if (root.storage_tensor != root_tensor or root.layout.offset != 0 or !isContiguous(root)) return false;
@@ -134,47 +73,52 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
             return false;
         }
 
-        pub fn planMap(comptime graph: anytype, comptime group: anytype) type {
-            const built = comptime buildMap(graph, group);
-            return struct {
-                pub const input_ids = built.inputs[0..built.input_count].*;
-                pub const output_ids = built.outputs;
-                const instructions = built.instructions[0..built.instruction_count].*;
-                const stores = built.stores;
-                const axis_order = built.axis_order[0..built.axis_count].*;
-                const loads = mapLoads(input_ids.len, .logical);
-                const domain_shape = graph.tensors[output_ids[0]].?.shape.dims[0..graph.tensors[output_ids[0]].?.shape.rank].*;
+        pub fn planMap(graph: anytype, group: anytype) Planned {
+            const built = buildMap(graph, group);
 
-                pub const kernel_plan: Plan = .{
-                    .region = .{
-                        .domain = .{ .shape = &domain_shape },
-                        .loads = &loads,
-                        .body = .{ .expression = .{ .instructions = &instructions } },
-                        .stores = &stores,
-                    },
-                    .strategy = .{ .traversal = .{
-                        .axis_order = &axis_order,
-                        .traversal = built.traversal,
-                        .vector_axis = built.vector_axis,
-                        .vector_width = built.vector_width,
-                    } },
-                };
+            const input_ids = built.inputs[0..built.input_count];
+            const output_ids = built.outputs[0..];
+            const instructions = built.instructions[0..built.instruction_count];
+            const stores = built.stores;
+            const axis_order = built.axis_order[0..built.axis_count];
+            const loads = mapLoads(input_ids.len, .logical);
+            const domain_shape = graph.tensors[output_ids[0]].?.shape.dims[0..graph.tensors[output_ids[0]].?.shape.rank];
+
+            const kernel_plan: Plan = .{
+                .region = .{
+                    .domain = .{ .shape = domain_shape },
+                    .loads = loads,
+                    .body = .{ .expression = .{ .instructions = instructions } },
+                    .stores = &stores,
+                },
+                .strategy = .{ .traversal = .{
+                    .axis_order = axis_order,
+                    .traversal = built.traversal,
+                    .vector_axis = built.vector_axis,
+                    .vector_width = built.vector_width,
+                } },
+            };
+
+            return .{
+                .input_ids = Memory.copy(usize, input_ids[0..]),
+                .output_ids = Memory.copy(usize, output_ids[0..]),
+                .kernel_plan = Memory.clone(kernel_plan),
             };
         }
 
         pub fn planRemap(
-            comptime graph: anytype,
-            comptime facts: GraphFacts,
-            comptime group: anytype,
-            comptime fusion_regions: FusionRegions,
-            comptime sinks: SinkSelection,
-        ) type {
+            graph: anytype,
+            facts: GraphFacts,
+            group: anytype,
+            fusion_regions: FusionRegions,
+            sinks: SinkSelection,
+        ) Planned {
             const root = graph.nodes[group.root_node].?;
             if (root.op.compute == .slice_loop and canUseLoopPlan(graph, root)) {
                 return PlannedLoopRemap(graph, group, root, fusion_regions, sinks);
             }
             const segment_count = group.segment_count;
-            const built = comptime buildRemap(
+            const built = buildRemap(
                 graph,
                 facts,
                 group,
@@ -183,106 +127,110 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
                 fusion_regions,
                 sinks,
             );
-            if (comptime inferLoopFromSegments(graph, root, built)) |loop| {
+            if (inferLoopFromSegments(graph, root, built)) |loop| {
                 return PlannedInferredLoopRemap(graph, root, built, loop);
             }
-            return struct {
-                pub const input_ids = built.inputs[0..built.input_count].*;
-                pub const output_ids = [1]usize{root.result};
-                const segments = built.segments;
-                const instructions = built.instructions[0..built.instruction_count].*;
-                const loads = mapLoads(
-                    input_ids.len,
-                    if (instructions.len == 0) .segmented else .composed,
-                );
-                const stores = [_]RegionAccess.Store{.{
-                    .output = 0,
-                    .access = .segmented,
-                    .value = .transfer,
-                }};
-                const domain_shape = graph.tensors[root.result].?.shape.dims[0..graph.tensors[root.result].?.shape.rank].*;
 
-                pub const kernel_plan: Plan = .{
-                    .region = .{
-                        .domain = .{ .shape = &domain_shape },
-                        .loads = &loads,
-                        .body = if (instructions.len == 0)
-                            .transfer
-                        else
-                            .{ .expression_transfer = .{ .instructions = &instructions } },
-                        .stores = &stores,
-                    },
-                    .strategy = .{ .segmented = .{
-                        .segments = &segments,
-                        .vector_width = std.simd.suggestVectorLength(
-                            graph.tensors[root.result].?.dtype.Scalar(),
-                        ) orelse 1,
-                    } },
-                };
+            const input_ids = built.inputs[0..built.input_count];
+            const output_ids = [1]usize{root.result};
+            const segments = built.segments;
+            const instructions = built.instructions[0..built.instruction_count];
+            const loads = mapLoads(
+                input_ids.len,
+                if (instructions.len == 0) .segmented else .composed,
+            );
+            const stores = [_]RegionAccess.Store{.{
+                .output = 0,
+                .access = .segmented,
+                .value = .transfer,
+            }};
+            const domain_shape = graph.tensors[root.result].?.shape.dims[0..graph.tensors[root.result].?.shape.rank];
+
+            const kernel_plan: Plan = .{
+                .region = .{
+                    .domain = .{ .shape = domain_shape },
+                    .loads = loads,
+                    .body = if (instructions.len == 0)
+                        .transfer
+                    else
+                        .{ .expression_transfer = .{ .instructions = instructions } },
+                    .stores = &stores,
+                },
+                .strategy = .{ .segmented = .{
+                    .segments = segments,
+                    .vector_width = (graph.tensors[root.result].?.dtype).vectorLength() orelse 1,
+                } },
+            };
+
+            return .{
+                .input_ids = Memory.copy(usize, input_ids[0..]),
+                .output_ids = Memory.copy(usize, output_ids[0..]),
+                .kernel_plan = Memory.clone(kernel_plan),
             };
         }
 
-        fn InferredLoop(comptime iteration_count: usize) type {
-            return struct {
-                offsets: [iteration_count][Plan.SegmentedPlan.max_rank]isize,
-                boundaries: [iteration_count]Plan.LoopPlan.Boundary,
-                source_tensor: usize,
-            };
-        }
+        const InferredLoop = struct {
+            offsets: [][Plan.SegmentedPlan.max_rank]isize,
+            boundaries: []Plan.LoopPlan.Boundary,
+            source_tensor: usize,
+        };
 
         fn PlannedInferredLoopRemap(
-            comptime graph: anytype,
-            comptime root: anytype,
-            comptime built: anytype,
-            comptime loop: anytype,
-        ) type {
+            graph: anytype,
+            root: anytype,
+            built: anytype,
+            loop: anytype,
+        ) Planned {
             const output = graph.tensors[root.result].?;
             const iteration_count = output.shape.at(output.shape.rank - 1);
-            return struct {
-                const has_expression = built.instruction_count != 0;
-                pub const input_ids = if (has_expression)
-                    built.inputs[0..built.input_count].*
-                else
-                    [1]usize{loop.source_tensor};
-                pub const output_ids = [1]usize{root.result};
-                const instructions = built.instructions[0..built.instruction_count].*;
-                const offset_storage = loop.offsets;
-                const iterations = makeInferredLoopIterations(iteration_count, output.shape.rank, offset_storage, loop.boundaries);
-                const loads = mapLoads(input_ids.len, .loop);
-                const stores = [_]RegionAccess.Store{.{
-                    .output = 0,
-                    .access = .loop,
-                    .value = .transfer,
-                }};
-                const domain_shape = output.shape.dims[0..output.shape.rank].*;
 
-                pub const kernel_plan: Plan = .{
-                    .region = .{
-                        .domain = .{ .shape = &domain_shape },
-                        .loads = &loads,
-                        .body = if (has_expression)
-                            .{ .expression_transfer = .{ .instructions = &instructions } }
-                        else
-                            .transfer,
-                        .stores = &stores,
-                    },
-                    .strategy = .{ .loop = .{
-                        .axis = @intCast(output.shape.rank - 1),
-                        .iterations = &iterations,
-                        .value = if (has_expression) built.segments[0].expression_value.? else .{ .input = 0 },
-                        .vector_width = inferredLoopVectorWidth(graph, output, built),
-                    } },
-                };
+            const has_expression = built.instruction_count != 0;
+            const source_input = [_]usize{loop.source_tensor};
+            const input_ids: []const usize = if (has_expression) built.inputs[0..built.input_count] else &source_input;
+            const output_ids = [1]usize{root.result};
+            const instructions = built.instructions[0..built.instruction_count];
+            const offset_storage = loop.offsets;
+            const iterations = makeInferredLoopIterations(iteration_count, output.shape.rank, offset_storage, loop.boundaries);
+            const loads = mapLoads(input_ids.len, .loop);
+            const stores = [_]RegionAccess.Store{.{
+                .output = 0,
+                .access = .loop,
+                .value = .transfer,
+            }};
+            const domain_shape = output.shape.dims[0..output.shape.rank];
+
+            const kernel_plan: Plan = .{
+                .region = .{
+                    .domain = .{ .shape = domain_shape },
+                    .loads = loads,
+                    .body = if (has_expression)
+                        .{ .expression_transfer = .{ .instructions = instructions } }
+                    else
+                        .transfer,
+                    .stores = &stores,
+                },
+                .strategy = .{ .loop = .{
+                    .axis = @intCast(output.shape.rank - 1),
+                    .iterations = iterations,
+                    .value = if (has_expression) built.segments[0].expression_value.? else .{ .input = 0 },
+                    .vector_width = inferredLoopVectorWidth(graph, output, built),
+                } },
+            };
+
+            return .{
+                .input_ids = Memory.copy(usize, input_ids[0..]),
+                .output_ids = Memory.copy(usize, output_ids[0..]),
+                .kernel_plan = Memory.clone(kernel_plan),
             };
         }
 
         fn makeInferredLoopIterations(
-            comptime iteration_count: usize,
-            comptime rank: usize,
-            comptime offsets: [iteration_count][Plan.SegmentedPlan.max_rank]isize,
-            comptime boundaries: [iteration_count]Plan.LoopPlan.Boundary,
-        ) [iteration_count]Plan.LoopPlan.Iteration {
-            var iterations: [iteration_count]Plan.LoopPlan.Iteration = undefined;
+            iteration_count: usize,
+            rank: usize,
+            offsets: []const [Plan.SegmentedPlan.max_rank]isize,
+            boundaries: []const Plan.LoopPlan.Boundary,
+        ) []const Plan.LoopPlan.Iteration {
+            const iterations = Memory.alloc(Plan.LoopPlan.Iteration, iteration_count);
             for (0..iteration_count) |index| {
                 iterations[index] = .{
                     .offsets = offsets[index][0 .. rank - 1],
@@ -293,10 +241,10 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
         }
 
         fn inferLoopFromSegments(
-            comptime graph: anytype,
-            comptime root: anytype,
-            comptime built: anytype,
-        ) ?InferredLoop(graph.tensors[root.result].?.shape.at(graph.tensors[root.result].?.shape.rank - 1)) {
+            graph: anytype,
+            root: anytype,
+            built: anytype,
+        ) ?InferredLoop {
             if (root.op.compute != .concat) return null;
             const output = graph.tensors[root.result].?;
             if (output.shape.rank < 2 or root.op.compute.concat.axis != output.shape.rank - 1 or !isContiguous(output)) return null;
@@ -313,15 +261,18 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
             const source_tensor = graph.tensors[built.source_tensors[0]].?.storage_tensor;
             const source_info = graph.tensors[source_tensor].?;
             if (!std.mem.eql(usize, source_info.shape.slice(), output.shape.slice())) return null;
-            var pull_offsets: [iteration_count][Plan.SegmentedPlan.max_rank]isize = @splat(@splat(0));
-            var best_elements: [iteration_count]usize = @splat(0);
-            var pull_redirects: [iteration_count]?usize = @splat(null);
+            const pull_offsets = Memory.alloc([Plan.SegmentedPlan.max_rank]isize, iteration_count);
+            @memset(pull_offsets, @splat(0));
+            const best_elements = Memory.alloc(usize, iteration_count);
+            @memset(best_elements, 0);
+            const pull_redirects = Memory.alloc(?usize, iteration_count);
+            @memset(pull_redirects, null);
             var has_redirect = false;
 
             for (built.segments, built.source_tensors) |segment, segment_source| {
                 if (segment.extents[loop_axis] != 1) return null;
                 if (has_expression) {
-                    if (segment.expression_value == null or !std.meta.eql(segment.expression_value.?, value.?) or
+                    if (segment.expression_value == null or !Structural.equal(segment.expression_value.?, value.?) or
                         segment.expression_rank != rank)
                     {
                         return null;
@@ -367,13 +318,14 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
             }
             for (best_elements) |elements| if (elements == 0) return null;
 
-            var inferred: InferredLoop(iteration_count) = .{
-                .offsets = @splat(@splat(0)),
-                .boundaries = undefined,
+            var inferred: InferredLoop = .{
+                .offsets = Memory.alloc([Plan.SegmentedPlan.max_rank]isize, iteration_count),
+                .boundaries = Memory.alloc(Plan.LoopPlan.Boundary, iteration_count),
                 .source_tensor = source_tensor,
             };
             if (has_redirect) {
-                var inverse: [iteration_count]?usize = @splat(null);
+                const inverse = Memory.alloc(?usize, iteration_count);
+                @memset(inverse, null);
                 for (0..iteration_count) |channel| {
                     const redirect = pull_redirects[channel] orelse if (allZero(pull_offsets[channel][0..loop_axis])) channel else return null;
                     if (inverse[redirect] != null) return null;
@@ -414,8 +366,8 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
             return inferred;
         }
 
-        fn inferredLoopVectorWidth(comptime graph: anytype, comptime output: anytype, comptime built: anytype) usize {
-            const suggested = std.simd.suggestVectorLength(output.dtype.Scalar()) orelse 1;
+        fn inferredLoopVectorWidth(graph: anytype, output: anytype, built: anytype) usize {
+            const suggested = (output.dtype).vectorLength() orelse 1;
             return if (output.shape.at(output.shape.rank - 1) >= suggested and
                 loopInputsSupportVectorAxis(graph, output, built, output.shape.rank - 1))
                 suggested
@@ -424,13 +376,13 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
         }
 
         fn decodeContiguousOffset(
-            comptime offset: usize,
-            comptime shape: []const usize,
-        ) ?[shape.len]usize {
+            offset: usize,
+            shape: []const usize,
+        ) ?[Plan.SegmentedPlan.max_rank]usize {
             var elements: usize = 1;
             for (shape) |extent| elements *= extent;
             if (offset >= elements) return null;
-            var coordinates: [shape.len]usize = @splat(0);
+            var coordinates: [Plan.SegmentedPlan.max_rank]usize = @splat(0);
             var remaining = offset;
             var axis = shape.len;
             while (axis > 0) {
@@ -441,82 +393,94 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
             return coordinates;
         }
 
-        fn contiguousStride(comptime shape: []const usize, comptime axis: usize) isize {
+        fn contiguousStride(shape: []const usize, axis: usize) isize {
             var stride: usize = 1;
             for (shape[axis + 1 ..]) |extent| stride *= extent;
             return @intCast(stride);
         }
 
-        fn allZero(comptime values: []const isize) bool {
+        fn allZero(values: []const isize) bool {
             for (values) |value| if (value != 0) return false;
             return true;
         }
 
         fn PlannedLoopRemap(
-            comptime graph: anytype,
-            comptime group: anytype,
-            comptime root: anytype,
-            comptime fusion_regions: FusionRegions,
-            comptime sinks: SinkSelection,
-        ) type {
+            graph: anytype,
+            group: anytype,
+            root: anytype,
+            fusion_regions: FusionRegions,
+            sinks: SinkSelection,
+        ) Planned {
             _ = group;
             const attrs = root.op.compute.slice_loop;
-            const built = comptime buildLoopRemap(graph, root, fusion_regions, sinks);
-            return struct {
-                pub const input_ids = built.inputs[0..built.input_count].*;
-                pub const output_ids = [1]usize{root.result};
-                const instructions = built.instructions[0..built.instruction_count].*;
-                const iterations = built.iterations;
-                const loads = mapLoads(input_ids.len, .loop);
-                const stores = [_]RegionAccess.Store{.{
-                    .output = 0,
-                    .access = .loop,
-                    .value = .transfer,
-                }};
-                const domain_shape = graph.tensors[root.result].?.shape.dims[0..graph.tensors[root.result].?.shape.rank].*;
+            const built = buildLoopRemap(graph, root, fusion_regions, sinks);
 
-                pub const kernel_plan: Plan = .{
-                    .region = .{
-                        .domain = .{ .shape = &domain_shape },
-                        .loads = &loads,
-                        .body = if (instructions.len == 0)
-                            .transfer
-                        else
-                            .{ .expression_transfer = .{ .instructions = &instructions } },
-                        .stores = &stores,
-                    },
-                    .strategy = .{ .loop = .{
-                        .axis = @intCast(attrs.axis),
-                        .iterations = &iterations,
-                        .value = built.value,
-                        .vector_width = built.vector_width,
-                    } },
-                };
+            const input_ids = built.inputs[0..built.input_count];
+            const output_ids = [1]usize{root.result};
+            const instructions = built.instructions[0..built.instruction_count];
+            const iterations = built.iterations;
+            const loads = mapLoads(input_ids.len, .loop);
+            const stores = [_]RegionAccess.Store{.{
+                .output = 0,
+                .access = .loop,
+                .value = .transfer,
+            }};
+            const domain_shape = graph.tensors[root.result].?.shape.dims[0..graph.tensors[root.result].?.shape.rank];
+
+            const kernel_plan: Plan = .{
+                .region = .{
+                    .domain = .{ .shape = domain_shape },
+                    .loads = loads,
+                    .body = if (instructions.len == 0)
+                        .transfer
+                    else
+                        .{ .expression_transfer = .{ .instructions = instructions } },
+                    .stores = &stores,
+                },
+                .strategy = .{ .loop = .{
+                    .axis = @intCast(attrs.axis),
+                    .iterations = iterations,
+                    .value = built.value,
+                    .vector_width = built.vector_width,
+                } },
+            };
+
+            return .{
+                .input_ids = Memory.copy(usize, input_ids[0..]),
+                .output_ids = Memory.copy(usize, output_ids[0..]),
+                .kernel_plan = Memory.clone(kernel_plan),
             };
         }
 
-        fn LoopBuildResult(comptime graph: anytype, comptime iteration_count: usize) type {
+        fn LoopBuildResult() type {
             return struct {
-                inputs: [graph.tensor_ct]usize = undefined,
+                pub fn workspace(value: @This()) @This() {
+                    var result = value;
+                    result.inputs = Memory.array(usize, if (capacity) |c| c.max_tensors else null, Memory.sizes().max_tensors, undefined);
+                    result.instructions = Memory.array(Expression.Program.Instruction, if (capacity) |c| c.max_nodes else null, Memory.sizes().max_nodes, undefined);
+                    result.values = Memory.array(?Expression.Program.ValueRef, if (capacity) |c| c.max_tensors else null, Memory.sizes().max_tensors, null);
+                    return result;
+                }
+                inputs: Memory.Array(usize, if (capacity) |c| c.max_tensors else null) = if (capacity != null) @splat(undefined) else &.{},
                 input_count: usize = 0,
-                instructions: [graph.node_ct]Expression.Program.Instruction = undefined,
+                instructions: Memory.Array(Expression.Program.Instruction, if (capacity) |c| c.max_nodes else null) = if (capacity != null) @splat(undefined) else &.{},
                 instruction_count: usize = 0,
-                values: [graph.tensor_ct]?Expression.Program.ValueRef = @splat(null),
-                iterations: [iteration_count]Plan.LoopPlan.Iteration = undefined,
+                values: Memory.Array(?Expression.Program.ValueRef, if (capacity) |c| c.max_tensors else null) = if (capacity != null) @splat(null) else &.{},
+                iterations: []Plan.LoopPlan.Iteration = undefined,
                 value: Expression.Program.ValueRef = .{ .input = 0 },
                 vector_width: usize = 1,
             };
         }
 
         fn buildLoopRemap(
-            comptime graph: anytype,
-            comptime root: anytype,
-            comptime fusion_regions: FusionRegions,
-            comptime sinks: SinkSelection,
-        ) LoopBuildResult(graph, root.op.compute.slice_loop.iterations.len) {
+            graph: anytype,
+            root: anytype,
+            fusion_regions: FusionRegions,
+            sinks: SinkSelection,
+        ) LoopBuildResult() {
             const attrs = root.op.compute.slice_loop;
             const input_id = graph.input_refs[root.input_start].?;
-            var built: LoopBuildResult(graph, attrs.iterations.len) = .{};
+            var built = LoopBuildResult().workspace(.{ .iterations = Memory.alloc(Plan.LoopPlan.Iteration, attrs.iterations.len) });
             if (sunkMapGroupForTensor(graph, input_id, fusion_regions, sinks)) |map_group| {
                 built.value = ExpressionBuilder.buildValue(graph, map_group.nodes, input_id, &built);
             } else {
@@ -538,7 +502,7 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
             }
 
             const output = graph.tensors[root.result].?;
-            const suggested = std.simd.suggestVectorLength(output.dtype.Scalar()) orelse 1;
+            const suggested = (output.dtype).vectorLength() orelse 1;
             built.vector_width = if (@as(usize, @intCast(attrs.axis)) == output.shape.rank - 1 and
                 attrs.iterations.len >= suggested and
                 loopInputsSupportVectorAxis(graph, output, &built, @intCast(attrs.axis)))
@@ -548,12 +512,13 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
             return built;
         }
 
-        fn canUseLoopPlan(comptime graph: anytype, comptime root: anytype) bool {
+        fn canUseLoopPlan(graph: anytype, root: anytype) bool {
             const attrs = root.op.compute.slice_loop;
             const output = graph.tensors[root.result].?;
             if (attrs.axis != output.shape.rank - 1 or attrs.iterations.len == 0) return false;
             const redirect_mode = attrs.iterations[0].boundary == .redirect;
-            var seen: [attrs.iterations.len]bool = @splat(false);
+            const seen = Memory.alloc(bool, attrs.iterations.len);
+            @memset(seen, false);
             for (attrs.iterations) |iteration| {
                 if ((iteration.boundary == .redirect) != redirect_mode) return false;
                 if (iteration.boundary == .redirect) {
@@ -575,10 +540,10 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
         }
 
         fn loopInputsSupportVectorAxis(
-            comptime graph: anytype,
-            comptime domain: anytype,
+            graph: anytype,
+            domain: anytype,
             built: anytype,
-            comptime axis: usize,
+            axis: usize,
         ) bool {
             for (built.inputs[0..built.input_count]) |input_id| {
                 const input = graph.tensors[input_id].?;
@@ -591,35 +556,42 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
             return true;
         }
 
-        fn mapLoads(comptime count: usize, comptime access: RegionAccess.Access) [count]RegionAccess.Load {
-            var loads: [count]RegionAccess.Load = undefined;
+        fn mapLoads(count: usize, access: RegionAccess.Access) []const RegionAccess.Load {
+            const loads = Memory.alloc(RegionAccess.Load, count);
             for (0..count) |index| loads[index] = .{ .input = index, .access = access };
             return loads;
         }
 
-        fn RemapBuildResult(comptime graph: anytype, comptime segment_count: usize) type {
+        fn RemapBuildResult() type {
             return struct {
-                inputs: [graph.tensor_ct]usize = undefined,
+                pub fn workspace(value: @This()) @This() {
+                    var result = value;
+                    result.inputs = Memory.array(usize, if (capacity) |c| c.max_tensors else null, Memory.sizes().max_tensors, undefined);
+                    result.instructions = Memory.array(Expression.Program.Instruction, if (capacity) |c| c.max_nodes else null, Memory.sizes().max_nodes, undefined);
+                    result.values = Memory.array(?Expression.Program.ValueRef, if (capacity) |c| c.max_tensors else null, Memory.sizes().max_tensors, null);
+                    return result;
+                }
+                inputs: Memory.Array(usize, if (capacity) |c| c.max_tensors else null) = if (capacity != null) @splat(undefined) else &.{},
                 input_count: usize = 0,
-                segments: [segment_count]Plan.SegmentedPlan.Segment = undefined,
-                source_tensors: [segment_count]usize = undefined,
+                segments: []Plan.SegmentedPlan.Segment = undefined,
+                source_tensors: []usize = undefined,
                 segment_count: usize = 0,
-                instructions: [graph.node_ct]Expression.Program.Instruction = undefined,
+                instructions: Memory.Array(Expression.Program.Instruction, if (capacity) |c| c.max_nodes else null) = if (capacity != null) @splat(undefined) else &.{},
                 instruction_count: usize = 0,
-                values: [graph.tensor_ct]?Expression.Program.ValueRef = @splat(null),
+                values: Memory.Array(?Expression.Program.ValueRef, if (capacity) |c| c.max_tensors else null) = if (capacity != null) @splat(null) else &.{},
             };
         }
 
         fn buildRemap(
-            comptime graph: anytype,
-            comptime facts: GraphFacts,
-            comptime group: anytype,
-            comptime root_tensor: usize,
-            comptime segment_count: usize,
-            comptime fusion_regions: FusionRegions,
-            comptime sinks: SinkSelection,
-        ) RemapBuildResult(graph, segment_count) {
-            var built: RemapBuildResult(graph, segment_count) = .{};
+            graph: anytype,
+            facts: GraphFacts,
+            group: anytype,
+            root_tensor: usize,
+            segment_count: usize,
+            fusion_regions: FusionRegions,
+            sinks: SinkSelection,
+        ) RemapBuildResult() {
+            var built = RemapBuildResult().workspace(.{ .segments = Memory.alloc(Plan.SegmentedPlan.Segment, segment_count), .source_tensors = Memory.alloc(usize, segment_count) });
             const output = graph.tensors[root_tensor].?;
             var destination_strides: [Plan.SegmentedPlan.max_rank]isize = @splat(0);
             for (0..output.shape.rank) |axis| destination_strides[axis] = output.layout.strides[axis];
@@ -632,7 +604,7 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
                 destination_strides,
                 &built,
             );
-            if (built.segment_count != segment_count) @compileError("remap segment counting disagrees with lowering");
+            if (built.segment_count != segment_count) Memory.fail("remap segment counting disagrees with lowering");
             for (0..built.segment_count) |segment_index| {
                 const source_tensor = built.source_tensors[segment_index];
                 if (sunkMapGroupForTensor(graph, source_tensor, fusion_regions, sinks)) |map_group| {
@@ -659,11 +631,11 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
         }
 
         pub fn sunkMapGroupForTensor(
-            comptime graph: anytype,
-            comptime tensor_id: usize,
-            comptime fusion_regions: FusionRegions,
-            comptime sinks: SinkSelection,
-        ) ?*const Analysis.MapGroup(capacity.max_nodes) {
+            graph: anytype,
+            tensor_id: usize,
+            fusion_regions: FusionRegions,
+            sinks: SinkSelection,
+        ) ?*const Analysis.MapGroup(Memory.bound(capacity, "max_nodes")) {
             const storage_tensor = graph.tensors[tensor_id].?.storage_tensor;
             const producer_id = switch (graph.tensors[storage_tensor].?.origin) {
                 .node => |node_id| node_id,
@@ -679,12 +651,12 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
         }
 
         fn emitRemapTensor(
-            comptime graph: anytype,
-            comptime facts: GraphFacts,
-            comptime group: anytype,
-            comptime tensor_id: usize,
-            comptime destination_offset: usize,
-            comptime destination_strides: [Plan.SegmentedPlan.max_rank]isize,
+            graph: anytype,
+            facts: GraphFacts,
+            group: anytype,
+            tensor_id: usize,
+            destination_offset: usize,
+            destination_strides: [Plan.SegmentedPlan.max_rank]isize,
             built: anytype,
         ) void {
             const producer_id = switch (graph.tensors[tensor_id].?.origin) {
@@ -732,10 +704,10 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
         }
 
         fn emitLeaf(
-            comptime graph: anytype,
-            comptime tensor_id: usize,
-            comptime destination_offset: usize,
-            comptime destination_strides: [Plan.SegmentedPlan.max_rank]isize,
+            graph: anytype,
+            tensor_id: usize,
+            destination_offset: usize,
+            destination_strides: [Plan.SegmentedPlan.max_rank]isize,
             built: anytype,
         ) void {
             const input = graph.tensors[tensor_id].?;
@@ -756,10 +728,10 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
         }
 
         fn emitShift(
-            comptime graph: anytype,
-            comptime mapping: *const Analysis.CoordinateMapping(capacity.max_rank),
-            comptime destination_offset: usize,
-            comptime destination_strides: [Plan.SegmentedPlan.max_rank]isize,
+            graph: anytype,
+            mapping: *const Analysis.CoordinateMapping(Memory.rank(capacity)),
+            destination_offset: usize,
+            destination_strides: [Plan.SegmentedPlan.max_rank]isize,
             built: anytype,
         ) void {
             const input_id = mapping.cases[0].input;
@@ -788,16 +760,16 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
         }
 
         fn emitSliceLoop(
-            comptime graph: anytype,
-            comptime node: anytype,
-            comptime attrs: Semantic.Op.Compute.SliceLoopAttrs,
-            comptime destination_offset: usize,
-            comptime destination_strides: [Plan.SegmentedPlan.max_rank]isize,
+            graph: anytype,
+            node: anytype,
+            attrs: Semantic.Op.Compute.SliceLoopAttrs,
+            destination_offset: usize,
+            destination_strides: [Plan.SegmentedPlan.max_rank]isize,
             built: anytype,
         ) void {
             const input_id = graph.input_refs[node.input_start].?;
             const output = graph.tensors[node.result].?;
-            inline for (attrs.iterations, 0..) |iteration, iteration_index| {
+            for (attrs.iterations, 0..) |iteration, iteration_index| {
                 emitSliceLoopAxis(
                     graph,
                     input_id,
@@ -820,21 +792,21 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
         }
 
         fn emitSliceLoopAxis(
-            comptime graph: anytype,
-            comptime input_id: usize,
-            comptime output: anytype,
-            comptime attrs: Semantic.Op.Compute.SliceLoopAttrs,
-            comptime iteration: Semantic.Op.Compute.SliceLoopAttrs.Iteration,
-            comptime iteration_index: usize,
-            comptime destination_offset: usize,
-            comptime destination_strides: [Plan.SegmentedPlan.max_rank]isize,
-            comptime axis: usize,
-            comptime offset_axis: usize,
-            comptime outside: bool,
-            comptime extents: [Plan.SegmentedPlan.max_rank]usize,
-            comptime source_starts: [Plan.SegmentedPlan.max_rank]usize,
-            comptime source_steps: [Plan.SegmentedPlan.max_rank]isize,
-            comptime destination_starts: [Plan.SegmentedPlan.max_rank]usize,
+            graph: anytype,
+            input_id: usize,
+            output: anytype,
+            attrs: Semantic.Op.Compute.SliceLoopAttrs,
+            iteration: Semantic.Op.Compute.SliceLoopAttrs.Iteration,
+            iteration_index: usize,
+            destination_offset: usize,
+            destination_strides: [Plan.SegmentedPlan.max_rank]isize,
+            axis: usize,
+            offset_axis: usize,
+            outside: bool,
+            extents: [Plan.SegmentedPlan.max_rank]usize,
+            source_starts: [Plan.SegmentedPlan.max_rank]usize,
+            source_steps: [Plan.SegmentedPlan.max_rank]isize,
+            destination_starts: [Plan.SegmentedPlan.max_rank]usize,
             built: anytype,
         ) void {
             const loop_axis: usize = @intCast(attrs.axis);
@@ -868,13 +840,13 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
                 return;
             }
 
-            const runs = ShiftCoordinates.runs(
+            const runs = ShiftCoordinates.runsSlice(
                 output.shape.at(axis),
                 iteration.offsets[offset_axis],
                 sliceLoopBoundary(iteration.boundary),
             );
-            inline for (0..runs.count) |run_index| {
-                const run = runs.values[run_index];
+            for (0..runs.len) |run_index| {
+                const run = runs[run_index];
                 var next_extents = extents;
                 var next_source_starts = source_starts;
                 var next_source_steps = source_steps;
@@ -907,21 +879,21 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
         }
 
         fn emitSliceLoopNextAxis(
-            comptime graph: anytype,
-            comptime input_id: usize,
-            comptime output: anytype,
-            comptime attrs: Semantic.Op.Compute.SliceLoopAttrs,
-            comptime iteration: Semantic.Op.Compute.SliceLoopAttrs.Iteration,
-            comptime iteration_index: usize,
-            comptime destination_offset: usize,
-            comptime destination_strides: [Plan.SegmentedPlan.max_rank]isize,
-            comptime axis: usize,
-            comptime offset_axis: usize,
-            comptime outside: bool,
-            comptime extents: [Plan.SegmentedPlan.max_rank]usize,
-            comptime source_starts: [Plan.SegmentedPlan.max_rank]usize,
-            comptime source_steps: [Plan.SegmentedPlan.max_rank]isize,
-            comptime destination_starts: [Plan.SegmentedPlan.max_rank]usize,
+            graph: anytype,
+            input_id: usize,
+            output: anytype,
+            attrs: Semantic.Op.Compute.SliceLoopAttrs,
+            iteration: Semantic.Op.Compute.SliceLoopAttrs.Iteration,
+            iteration_index: usize,
+            destination_offset: usize,
+            destination_strides: [Plan.SegmentedPlan.max_rank]isize,
+            axis: usize,
+            offset_axis: usize,
+            outside: bool,
+            extents: [Plan.SegmentedPlan.max_rank]usize,
+            source_starts: [Plan.SegmentedPlan.max_rank]usize,
+            source_steps: [Plan.SegmentedPlan.max_rank]isize,
+            destination_starts: [Plan.SegmentedPlan.max_rank]usize,
             built: anytype,
         ) void {
             if (axis + 1 < output.shape.rank) {
@@ -963,18 +935,18 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
         }
 
         fn emitSliceLoopSegment(
-            comptime graph: anytype,
-            comptime input_id: usize,
-            comptime rank: usize,
-            comptime attrs: Semantic.Op.Compute.SliceLoopAttrs,
-            comptime iteration: Semantic.Op.Compute.SliceLoopAttrs.Iteration,
-            comptime destination_base: usize,
-            comptime destination_strides: [Plan.SegmentedPlan.max_rank]isize,
-            comptime outside: bool,
-            comptime extents: [Plan.SegmentedPlan.max_rank]usize,
-            comptime source_starts: [Plan.SegmentedPlan.max_rank]usize,
-            comptime source_steps: [Plan.SegmentedPlan.max_rank]isize,
-            comptime destination_starts: [Plan.SegmentedPlan.max_rank]usize,
+            graph: anytype,
+            input_id: usize,
+            rank: usize,
+            attrs: Semantic.Op.Compute.SliceLoopAttrs,
+            iteration: Semantic.Op.Compute.SliceLoopAttrs.Iteration,
+            destination_base: usize,
+            destination_strides: [Plan.SegmentedPlan.max_rank]isize,
+            outside: bool,
+            extents: [Plan.SegmentedPlan.max_rank]usize,
+            source_starts: [Plan.SegmentedPlan.max_rank]usize,
+            source_steps: [Plan.SegmentedPlan.max_rank]isize,
+            destination_starts: [Plan.SegmentedPlan.max_rank]usize,
             built: anytype,
         ) void {
             const input = graph.tensors[input_id].?;
@@ -1012,7 +984,7 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
             built.segment_count += 1;
         }
 
-        fn sliceLoopBoundary(comptime boundary: Semantic.Op.Compute.SliceLoopAttrs.Boundary) Semantic.Op.Compute.ShiftAttrs.Boundary {
+        fn sliceLoopBoundary(boundary: Semantic.Op.Compute.SliceLoopAttrs.Boundary) Semantic.Op.Compute.ShiftAttrs.Boundary {
             return switch (boundary) {
                 .wrap => .wrap,
                 .edge => .edge,
@@ -1022,21 +994,21 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
         }
 
         fn emitShiftAxis(
-            comptime graph: anytype,
-            comptime mapping: *const Analysis.CoordinateMapping(capacity.max_rank),
-            comptime input_id: usize,
-            comptime destination_offset: usize,
-            comptime destination_strides: [Plan.SegmentedPlan.max_rank]isize,
-            comptime axis: usize,
-            comptime outside: bool,
-            comptime extents: [Plan.SegmentedPlan.max_rank]usize,
-            comptime source_starts: [Plan.SegmentedPlan.max_rank]usize,
-            comptime source_steps: [Plan.SegmentedPlan.max_rank]isize,
-            comptime destination_starts: [Plan.SegmentedPlan.max_rank]usize,
+            graph: anytype,
+            mapping: *const Analysis.CoordinateMapping(Memory.rank(capacity)),
+            input_id: usize,
+            destination_offset: usize,
+            destination_strides: [Plan.SegmentedPlan.max_rank]isize,
+            axis: usize,
+            outside: bool,
+            extents: [Plan.SegmentedPlan.max_rank]usize,
+            source_starts: [Plan.SegmentedPlan.max_rank]usize,
+            source_steps: [Plan.SegmentedPlan.max_rank]isize,
+            destination_starts: [Plan.SegmentedPlan.max_rank]usize,
             built: anytype,
         ) void {
             const shift = mapping.cases[0].coordinates[axis].shift;
-            inline for (shift.runs) |run| {
+            for (shift.runs) |run| {
                 var next_extents = extents;
                 var next_source_starts = source_starts;
                 var next_source_steps = source_steps;
@@ -1083,17 +1055,17 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
         }
 
         fn emitShiftSegment(
-            comptime graph: anytype,
-            comptime mapping: *const Analysis.CoordinateMapping(capacity.max_rank),
-            comptime input_id: usize,
-            comptime rank: usize,
-            comptime destination_base: usize,
-            comptime destination_strides: [Plan.SegmentedPlan.max_rank]isize,
-            comptime outside: bool,
-            comptime extents: [Plan.SegmentedPlan.max_rank]usize,
-            comptime source_starts: [Plan.SegmentedPlan.max_rank]usize,
-            comptime source_steps: [Plan.SegmentedPlan.max_rank]isize,
-            comptime destination_starts: [Plan.SegmentedPlan.max_rank]usize,
+            graph: anytype,
+            mapping: *const Analysis.CoordinateMapping(Memory.rank(capacity)),
+            input_id: usize,
+            rank: usize,
+            destination_base: usize,
+            destination_strides: [Plan.SegmentedPlan.max_rank]isize,
+            outside: bool,
+            extents: [Plan.SegmentedPlan.max_rank]usize,
+            source_starts: [Plan.SegmentedPlan.max_rank]usize,
+            source_steps: [Plan.SegmentedPlan.max_rank]isize,
+            destination_starts: [Plan.SegmentedPlan.max_rank]usize,
             built: anytype,
         ) void {
             const selected_input_id = if (outside)
@@ -1127,7 +1099,7 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
             built.segment_count += 1;
         }
 
-        fn addRemapInput(comptime tensor_id: usize, built: anytype) usize {
+        fn addRemapInput(tensor_id: usize, built: anytype) usize {
             for (built.inputs[0..built.input_count], 0..) |existing, index| {
                 if (existing == tensor_id) return index;
             }
@@ -1137,16 +1109,24 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
             return index;
         }
 
-        fn MapBuildResult(comptime graph: anytype) type {
+        fn MapBuildResult() type {
             return struct {
-                inputs: [graph.tensor_ct]usize = undefined,
+                pub fn workspace(value: @This()) @This() {
+                    var result = value;
+                    result.inputs = Memory.array(usize, if (capacity) |c| c.max_tensors else null, Memory.sizes().max_tensors, undefined);
+                    result.instructions = Memory.array(Expression.Program.Instruction, if (capacity) |c| c.max_nodes else null, Memory.sizes().max_nodes, undefined);
+                    result.values = Memory.array(?Expression.Program.ValueRef, if (capacity) |c| c.max_tensors else null, Memory.sizes().max_tensors, null);
+                    result.axis_order = Memory.array(u8, Memory.rank(capacity), Memory.sizes().max_rank, 0);
+                    return result;
+                }
+                inputs: Memory.Array(usize, if (capacity) |c| c.max_tensors else null) = if (capacity != null) @splat(undefined) else &.{},
                 input_count: usize = 0,
                 outputs: [1]usize = undefined,
-                instructions: [graph.node_ct]Expression.Program.Instruction = undefined,
+                instructions: Memory.Array(Expression.Program.Instruction, if (capacity) |c| c.max_nodes else null) = if (capacity != null) @splat(undefined) else &.{},
                 instruction_count: usize = 0,
                 stores: [1]RegionAccess.Store = undefined,
-                values: [graph.tensor_ct]?Expression.Program.ValueRef = @splat(null),
-                axis_order: [capacity.max_rank]u8 = @splat(0),
+                values: Memory.Array(?Expression.Program.ValueRef, if (capacity) |c| c.max_tensors else null) = if (capacity != null) @splat(null) else &.{},
+                axis_order: Memory.Array(u8, Memory.rank(capacity)) = if ((Memory.rank(capacity)) != null) @splat(0) else &.{},
                 axis_count: usize = 0,
                 traversal: Plan.Traversal = .strided,
                 vector_axis: ?u8 = null,
@@ -1154,8 +1134,8 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
             };
         }
 
-        fn buildMap(comptime graph: anytype, comptime group: anytype) MapBuildResult(graph) {
-            var built: MapBuildResult(graph) = .{};
+        fn buildMap(graph: anytype, group: anytype) MapBuildResult() {
+            var built: MapBuildResult() = Memory.init(MapBuildResult());
             const root = graph.nodes[group.root_node].?;
             const root_value = ExpressionBuilder.buildValue(graph, group.nodes, root.result, &built);
             built.outputs[0] = root.result;
@@ -1171,7 +1151,7 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
                     break;
                 }
             }
-            const suggested = std.simd.suggestVectorLength(vector_dtype.Scalar()) orelse 1;
+            const suggested = (vector_dtype).vectorLength() orelse 1;
             if (suggested > 1) {
                 var axis = output.shape.rank;
                 while (axis > 0) {
@@ -1199,10 +1179,10 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
         }
 
         fn mapInputsSupportVectorAxis(
-            comptime graph: anytype,
-            comptime domain: anytype,
+            graph: anytype,
+            domain: anytype,
             built: anytype,
-            comptime axis: usize,
+            axis: usize,
         ) bool {
             for (built.inputs[0..built.input_count]) |input_id| {
                 const input = graph.tensors[input_id].?;
@@ -1215,7 +1195,7 @@ pub fn Planner(comptime capacity: Graph.Capacity) type {
             return true;
         }
 
-        fn isContiguous(comptime info: anytype) bool {
+        fn isContiguous(info: anytype) bool {
             var expected: isize = 1;
             var axis = info.shape.rank;
             while (axis > 0) {

@@ -31,4 +31,5 @@ benchmarks/regret.json
 benchmarks/report-regret.py
 
 #misc
-local_notes.md
+*local
+tmp

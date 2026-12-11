@@ -1,29 +1,10 @@
 const std = @import("std");
-const zgc = @import("zgc_internal").api;
+const dimensions = @import("benchmark_dimensions").Fusion;
+const Executable = @import("compiled_model").Executable;
 
-const rows = 256;
-const columns = 256;
+const rows = dimensions.rows;
+const columns = dimensions.columns;
 const element_count = rows * columns;
-
-const Sources = enum(usize) { lhs, rhs, bias };
-const Definition = zgc.DefinitionBuilder;
-
-const definition = blk: {
-    var builder = Definition.init();
-    const builder_sources = builder.sources(Sources);
-    const lhs = builder_sources.input(.lhs, .f32, &.{ rows, columns });
-    const rhs = builder_sources.input(.rhs, .f32, &.{ rows, columns });
-    const bias = builder_sources.input(.bias, .f32, &.{columns});
-    const expression = builder.add(builder.mul(lhs, rhs), bias);
-    builder.output(builder.sum(expression, .{ .axes = &.{1} }));
-    break :blk builder.finish();
-};
-
-const Executable = @import("benchmark_selection").executable(definition, &.{
-    .{ .source = .lhs, .binding = zgc.memory.Source.bound },
-    .{ .source = .rhs, .binding = zgc.memory.Source.bound },
-    .{ .source = .bias, .binding = zgc.memory.Source.bound },
-});
 
 pub const ZgcBenchmark = struct {
     const Self = @This();
@@ -130,7 +111,7 @@ fn directStep(state: *DirectBenchmark) void {
     }
 }
 
-fn fillMatrix(comptime source: Sources, storage: *[element_count]f32, comptime valueFn: anytype) void {
+fn fillMatrix(comptime source: Executable.SourceKeyType, storage: *[element_count]f32, comptime valueFn: anytype) void {
     const layout = Executable.Runtime.sourceLayout(source);
     for (0..rows) |row| {
         for (0..columns) |column| {

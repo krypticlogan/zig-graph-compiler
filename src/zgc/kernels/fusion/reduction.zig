@@ -142,7 +142,7 @@ fn executeVectorized(comptime plan: ReductionPlan, inputs: anytype, outputs: any
 inline fn selectedScalar(
     comptime plan: ReductionPlan,
     comptime dtype: Dtype,
-    comptime accumulator: @import("../../compiler/optimization/regions/root.zig").Reduction.Accumulator,
+    comptime accumulator: @import("../../ir/regions.zig").Reduction.Accumulator,
     inputs: anytype,
     values: anytype,
     coordinates: anytype,
@@ -162,7 +162,7 @@ inline fn selectedScalar(
 inline fn selectedVector(
     comptime plan: ReductionPlan,
     comptime dtype: Dtype,
-    comptime accumulator: @import("../../compiler/optimization/regions/root.zig").Reduction.Accumulator,
+    comptime accumulator: @import("../../ir/regions.zig").Reduction.Accumulator,
     inputs: anytype,
     values: anytype,
     coordinates: anytype,

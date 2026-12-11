@@ -1,6 +1,5 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const Graph = @import("graph.zig");
 const Tensor = @import("tensor.zig");
 const ScalarValue = @import("../storage/dtype.zig").ScalarValue;
 
@@ -73,68 +72,27 @@ fn hasLogicalRowMajorLayout(comptime info: anytype) bool {
     return true;
 }
 
-pub fn Executable(
-    comptime SourceKey: type,
-    comptime capacities: Graph.Capacity,
-    comptime raw: anytype,
-    comptime semantic_optimization: anytype,
-    comptime SemanticValidated: type,
-    comptime semantic_analysis: anytype,
-    comptime executable_search: anytype,
-    comptime selection: @import("../compiler/search.zig").SelectionOptions,
-    comptime Validated: type,
-    comptime lifetimes: anytype,
-    comptime SourcePlan: type,
-    comptime OutputPlan: type,
-    comptime MemoryPlan: type,
-    comptime source_name_table: []const [:0]const u8,
-) type {
-    const graph = Validated.graph;
-    const plan = MemoryPlan;
+/// Specialize a complete selected plan without importing optimizer state.
+pub fn materialize(comptime SourceKey: type, comptime executable_plan: @import("../ir/executable.zig").Program) type {
+    const graph = @import("../ir/executable.zig").staticProgram(executable_plan);
+    const capacities = executable_plan.capacity();
+    const Validated = @import("../ir/views.zig").Views(graph);
+    const SourcePlan = @import("../storage/source.zig").fromBindings(executable_plan.source_bindings);
+    const OutputPlan = @import("../storage/output.zig").fromSnapshot(executable_plan.output);
+    const plan = @import("../storage/storage.zig").fromSnapshot(executable_plan.storage);
+    const lifetimes: @import("../ir/lifetime.zig").Set(graph.tensor_ct) = .{
+        .tensor_lifetimes = executable_plan.lifetimes[0..].*,
+    };
+    const source_name_table = executable_plan.source_names;
     return struct {
         pub const SourceKeyType = SourceKey;
         pub const SourceError = error{SourceSizeMismatch};
         pub const OutputError = error{OutputSizeMismatch};
         pub const program = graph;
-        pub const structural_fingerprint = @import("../compiler/analysis/fingerprint.zig").executable(graph);
+        pub const executable_zgir = executable_plan;
+        pub const structural_fingerprint = @import("../ir/fingerprint.zig").executable(graph);
         pub const memory_plan = plan;
         pub const internal_capacity = capacities;
-        pub const raw_capacity = @import("../compiler/finalization.zig").count(raw);
-        pub const semantic_capacity = @import("../compiler/finalization.zig").count(SemanticValidated.graph);
-        pub const raw_graph = raw;
-        pub const semantic_graph = SemanticValidated.graph;
-        pub const semantic_optimization_result = semantic_optimization;
-        pub const semantic_provenance = semantic_optimization.provenance;
-        pub const semantic_analysis_result = semantic_analysis;
-        pub const reference_executable_candidate = executable_search.reference;
-        pub const executable_candidate_frontier = executable_search.frontier;
-        pub const executable_candidate_count = executable_search.generated_count;
-        pub const search_executable_limit_reached = executable_search.executable_limit_reached;
-        pub const search_composition_attempts = executable_search.composition_attempts;
-        pub const search_composition_limit_reached = executable_search.composition_limit_reached;
-        pub const representation_candidate_count = executable_search.representation_candidate_count;
-        pub const fusion_candidate_count = executable_search.fusion_candidate_count;
-        pub const layout_candidate_count = executable_search.layout_candidate_count;
-        pub const remap_candidate_count = executable_search.remap_candidate_count;
-        pub const contraction_candidate_count = executable_search.contraction_candidate_count;
-        pub const generated_contraction_strategies = executable_search.generated_contraction_strategies;
-        pub const selection_options = selection;
-        pub const selected_executable_candidate_index = executable_search.selectedIndex(selection);
-        pub const selected_executable_candidate = candidate: {
-            const selected = executable_search.selected(selection);
-            break :candidate @import("../compiler/search.zig").PlanCandidate(capacities){
-                .executable = graph,
-                .lifetimes = selected.lifetimes,
-                .storage = selected.storage,
-                .outputs = selected.outputs,
-                .origin = selected.origin,
-                .fusion_regime = selected.fusion_regime,
-                .layout_regime = selected.layout_regime,
-                .remap_regime = selected.remap_regime,
-                .schedule = selected.schedule,
-                .cost = selected.cost,
-            };
-        };
         pub const lifetime_analysis = lifetimes;
         pub const source_plan = SourcePlan;
         pub const output_plan = OutputPlan;
@@ -195,7 +153,7 @@ pub fn Executable(
                 values: []outputScalar(output_index),
             ) OutputError!void {
                 if (comptime OutputPlan.output_binding != .bound) {
-                    @compileError("bindOutput requires executableWith(.{ .outputs = zgc.memory.Output.bound })");
+                    @compileError("bindOutput requires .bind_outputs = true in addGraph, or CLI --bind-outputs");
                 }
                 const info = comptime outputInfo(output_index);
                 if (values.len != info.shape.elementCount()) return error.OutputSizeMismatch;

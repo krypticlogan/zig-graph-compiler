@@ -129,6 +129,6 @@ test "image helpers declare channel-aware core inputs" {
     try std.testing.expectEqualSlices(
         usize,
         &.{ 2, 28, 28, 3 },
-        image_definition.tensors[0].value.shape.slice(),
+        image_definition.tensors[0].shape.slice(),
     );
 }

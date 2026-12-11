@@ -1,40 +1,10 @@
 const std = @import("std");
-const zgc = @import("zgc_internal").api;
+const dimensions = @import("benchmark_dimensions").Conway;
+pub const Executable = @import("compiled_model").Executable;
 
-const width = 120;
-const height = 88;
+const width = dimensions.width;
+const height = dimensions.height;
 const cell_count = width * height;
-
-const Sources = enum(usize) { world };
-const Definition = zgc.DefinitionBuilder;
-
-pub const Executable = model: {
-    var builder = Definition.init();
-    const builder_sources = builder.sources(Sources);
-    const world = builder_sources.input(.world, .bool, &.{ height, width });
-    const dead = builder.scalar(.bool, false);
-    const padded = builder.pad(world, dead, .{
-        .before = &.{ 1, 1 },
-        .after = &.{ 1, 1 },
-    });
-    const neighborhoods = builder.windows(padded, .{ .sizes = &.{ 3, 3 } });
-    const one = builder.scalar(.i8, 1);
-    const zero = builder.scalar(.i8, 0);
-    const neighborhood_values = builder.where(neighborhoods, one, zero);
-    const neighborhood_total = builder.sum(neighborhood_values, .{ .axes = &.{ -2, -1 } });
-    const center_value = builder.where(world, one, zero);
-    const neighbor_count = builder.sub(neighborhood_total, center_value);
-    const two = builder.scalar(.i8, 2);
-    const three = builder.scalar(.i8, 3);
-    builder.output(builder.logicalOr(
-        builder.equal(neighbor_count, three),
-        builder.logicalAnd(world, builder.equal(neighbor_count, two)),
-    ));
-    break :model @import("benchmark_selection").executable(builder.finish(), &.{.{
-        .source = .world,
-        .binding = zgc.memory.Source.bound,
-    }});
-};
 
 pub const ZgcBenchmark = struct {
     const Self = @This();

@@ -1,5 +1,5 @@
 const Plan = @import("../../execution/execution.zig");
-const Program = @import("../../compiler/optimization/fusion/expression.zig").Program;
+const Program = @import("../../ir/expression.zig").Program;
 const evaluation = @import("evaluation.zig");
 
 pub fn execute(

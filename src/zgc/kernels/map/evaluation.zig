@@ -1,5 +1,5 @@
 const std = @import("std");
-const Program = @import("../../compiler/optimization/fusion/expression.zig").Program;
+const Program = @import("../../ir/expression.zig").Program;
 const elementwise = @import("../elementwise_operation.zig");
 
 /// Evaluate one value from a compile-time expression program at logical domain

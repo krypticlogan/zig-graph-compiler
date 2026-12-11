@@ -1,6 +1,7 @@
 const std = @import("std");
 const rl = @import("raylib");
-const fluid = @import("fluid_model");
+const fluid = @import("lbm-graph.zig").Graph(@import("zgc"));
+const Runtime = @import("model_executable").Executable.Runtime;
 
 const cell_size = 3;
 const header_height = 108;
@@ -8,37 +9,36 @@ const arrow_spacing = 12;
 const screen_width: i32 = fluid.W * cell_size;
 const screen_height: i32 = fluid.H * cell_size + header_height;
 const population_count = fluid.H * fluid.W * 9;
-const smoke_population_count = fluid.H * fluid.W * 5;
 const cell_count = fluid.H * fluid.W;
 const fluid_weights = [9]f32{ 4.0 / 9.0, 1.0 / 9.0, 1.0 / 9.0, 1.0 / 9.0, 1.0 / 9.0, 1.0 / 36.0, 1.0 / 36.0, 1.0 / 36.0, 1.0 / 36.0 };
-const smoke_weights = [5]f32{ 1.0 / 3.0, 1.0 / 6.0, 1.0 / 6.0, 1.0 / 6.0, 1.0 / 6.0 };
 const cx = [9]f32{ 0, 1, 0, -1, 0, 1, -1, -1, 1 };
 const cy = [9]f32{ 0, 0, 1, 0, -1, 1, 1, -1, -1 };
 const Field = enum { speed, density };
 
-pub fn main() void {
+pub fn main() !void {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const runtime = try allocator.create(Runtime);
+    runtime.* = .init();
+    const populations = try allocator.create([population_count]f32);
+    const force_x = try allocator.create([cell_count]f32);
+    const force_y = try allocator.create([cell_count]f32);
+
     rl.setTraceLogLevel(.err);
     rl.initWindow(screen_width, screen_height, "ZGC D2Q9 fluid dynamics");
     defer rl.closeWindow();
     rl.setTargetFPS(60);
 
-    var runtime = fluid.FluidSmokeStep.Runtime.init();
     runtime.copySource(.cx, &cx) catch unreachable;
     runtime.copySource(.cy, &cy) catch unreachable;
     runtime.copySource(.fluid_weights, &fluid_weights) catch unreachable;
-    // runtime.copySource(.smoke_weights, &smoke_weights) catch unreachable;
 
-    var populations: [population_count]f32 = undefined;
-    // var smoke_populations: [smoke_population_count]f32 = @splat(0);
-    // var smoke_injection: [cell_count]f32 = undefined;
-    var force_x: [cell_count]f32 = @splat(0);
-    var force_y: [cell_count]f32 = @splat(0);
-    seedVortices(&populations);
-    // seedSmokeEmitter(&smoke_injection);
+    @memset(force_x, 0);
+    @memset(force_y, 0);
+    seedVortices(populations);
     var omega: f32 = 1.0;
-    // const smoke_omega: f32 = 1.2;
-    // const smoke_retention: f32 = 0.997;
-    advance(&runtime, &populations, &force_x, &force_y, omega);
+    advance(runtime, populations, force_x, force_y, omega);
 
     var running = true;
     var step_count: u64 = 1;
@@ -48,30 +48,27 @@ pub fn main() void {
     var was_dragging = false;
 
     while (!rl.windowShouldClose()) {
-        updateForces(&force_x, &force_y, &previous_mouse, &was_dragging);
+        updateForces(force_x, force_y, &previous_mouse, &was_dragging);
         if (rl.isKeyPressed(.space)) running = !running;
         if (rl.isKeyPressed(.v)) field = if (field == .speed) .density else .speed;
-        // if (rl.isKeyPressed(.p)) view = if (view == .smoke) .data else .smoke;
         if (rl.isKeyPressed(.a)) show_vectors = !show_vectors;
         if (rl.isKeyPressed(.left_bracket)) omega = std.math.clamp(omega - 0.05, 0.6, 1.7);
         if (rl.isKeyPressed(.right_bracket)) omega = std.math.clamp(omega + 0.05, 0.6, 1.7);
         if (rl.isKeyPressed(.r)) {
-            seedVortices(&populations);
-            // smoke_populations = @splat(0);
-            force_x = @splat(0);
-            force_y = @splat(0);
-            advance(&runtime, &populations, &force_x, &force_y, omega);
+            seedVortices(populations);
+            @memset(force_x, 0);
+            @memset(force_y, 0);
+            advance(runtime, populations, force_x, force_y, omega);
             step_count = 1;
         } else if (rl.isKeyPressed(.n)) {
-            advance(&runtime, &populations, &force_x, &force_y, omega);
+            advance(runtime, populations, force_x, force_y, omega);
             step_count += 1;
             running = false;
         } else if (running) {
-            advance(&runtime, &populations, &force_x, &force_y, omega);
+            advance(runtime, populations, force_x, force_y, omega);
             step_count += 1;
         }
 
-        // const smoke = runtime.outputView(2).contiguousSlice().?;
         const density = runtime.outputView(1).contiguousSlice().?;
         const velocity_x = runtime.outputView(2).contiguousSlice().?;
         const velocity_y = runtime.outputView(3).contiguousSlice().?;
@@ -86,27 +83,18 @@ pub fn main() void {
 }
 
 fn advance(
-    runtime: *fluid.FluidSmokeStep.Runtime,
+    runtime: *Runtime,
     populations: *[population_count]f32,
-    // smoke_populations: *[smoke_population_count]f32,
-    // smoke_injection: *const [cell_count]f32,
     force_x: *const [cell_count]f32,
     force_y: *const [cell_count]f32,
     omega: f32,
-    // smoke_omega: f32,
-    // smoke_retention: f32,
 ) void {
     runtime.copyInput(.f, populations) catch unreachable;
-    // runtime.copyInput(.smoke_g, smoke_populations) catch unreachable;
-    // runtime.copyInput(.smoke_injection, smoke_injection) catch unreachable;
     runtime.copyInput(.force_x, force_x) catch unreachable;
     runtime.copyInput(.force_y, force_y) catch unreachable;
     runtime.copyInput(.omega, &.{omega}) catch unreachable;
-    // runtime.copyInput(.smoke_omega, &.{smoke_omega}) catch unreachable;
-    // runtime.copyInput(.smoke_retention, &.{smoke_retention}) catch unreachable;
     runtime.run();
     @memcpy(populations, runtime.outputView(0).contiguousSlice().?);
-    // @memcpy(smoke_populations, runtime.outputView(1).contiguousSlice().?);
 }
 
 fn updateForces(
@@ -186,22 +174,10 @@ fn seedVortices(populations: *[population_count]f32) void {
     }
 }
 
-fn seedSmokeEmitter(injection: *[cell_count]f32) void {
-    const center_x: f32 = @as(f32, @floatFromInt(fluid.W)) * 0.3;
-    const center_y: f32 = @as(f32, @floatFromInt(fluid.H)) * 0.5 + 12.0;
-    for (0..fluid.H) |y| {
-        for (0..fluid.W) |x| {
-            const dx = @as(f32, @floatFromInt(x)) - center_x;
-            const dy = @as(f32, @floatFromInt(y)) - center_y;
-            injection[y * fluid.W + x] = 0.035 * @exp(-(dx * dx + dy * dy) / 18.0);
-        }
-    }
-}
-
 fn drawHeader(running: bool, step_count: u64, field: Field, show_vectors: bool, omega: f32) void {
     rl.drawRectangle(0, 0, screen_width, header_height, rl.Color.init(22, 30, 42, 255));
     rl.drawText("D2Q9 lattice Boltzmann", 16, 8, 24, .ray_white);
-    rl.drawText("Space: pause  N: step  R: reset  P: smoke/data", 16, 65, 16, .light_gray);
+    rl.drawText("Space: pause  N: step  R: reset", 16, 65, 16, .light_gray);
     rl.drawText("V: speed/density  A: vectors  Drag: stir  [ / ]: omega", 16, 88, 16, .light_gray);
 
     var status_buffer: [128]u8 = undefined;
@@ -213,22 +189,6 @@ fn drawHeader(running: bool, step_count: u64, field: Field, show_vectors: bool, 
         omega,
     }, 0) catch unreachable;
     rl.drawText(status, 16, 39, 15, if (running) .lime else .gold);
-}
-
-fn drawSmoke(smoke: []const f32) void {
-    for (smoke, 0..) |concentration, index| {
-        const intensity = std.math.clamp(concentration / 0.8, 0.0, 1.0);
-        const shade: u8 = @intFromFloat(18.0 + 225.0 * @sqrt(intensity));
-        const x = index % fluid.W;
-        const y = index / fluid.W;
-        rl.drawRectangle(
-            @intCast(x * cell_size),
-            @intCast(header_height + y * cell_size),
-            cell_size,
-            cell_size,
-            rl.Color.init(shade, shade, @min(255, @as(u16, shade) + 8), 255),
-        );
-    }
 }
 
 fn drawField(field: Field, density: []const f32, ux: []const f32, uy: []const f32) void {

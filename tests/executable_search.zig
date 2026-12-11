@@ -166,6 +166,7 @@ test "contraction analysis choices lower to distinct specialized plans" {
         .{},
         .{},
         baseline_strategies,
+        .{},
     );
     const scalar = comptime internal.planning.Lowering(capacity).lower(
         Executable.semantic_graph,
@@ -173,6 +174,7 @@ test "contraction analysis choices lower to distinct specialized plans" {
         .{},
         .{},
         scalar_strategies,
+        .{},
     );
     try std.testing.expectEqual(.output_columns, baseline.nodes[0].?.op.compute.kernel.contraction.strategy);
     try std.testing.expectEqual(.scalar, scalar.nodes[0].?.op.compute.kernel.contraction.strategy);
@@ -284,7 +286,7 @@ test "zero branch allowance retains an optimized compatible anchor" {
     try std.testing.expectEqualSlices(f32, &.{ 1, 0, 3, 0, 5, 0, 7, 0 }, runtime.outputView(0).contiguousSlice().?);
 }
 
-test "single executable allowance preserves mandatory masked fusion" {
+test "unfused sum over where ignores values in the unselected branch" {
     const Executable = comptime blk: {
         var builder = zgc.DefinitionBuilder.init();
         const sources = builder.sources(enum { condition, input });
@@ -297,7 +299,7 @@ test "single executable allowance preserves mandatory masked fusion" {
         } });
     };
     try std.testing.expectEqual(@as(usize, 1), Executable.executable_candidate_count);
-    try std.testing.expectEqual(.planned, Executable.selected_executable_candidate.origin);
+    try std.testing.expectEqual(.reference, Executable.selected_executable_candidate.origin);
     var runtime = Executable.Runtime.init();
     try runtime.copyInput(.condition, &.{ true, false, true, false });
     try runtime.copyInput(.input, &.{ 1, std.math.nan(f32), 3, std.math.nan(f32) });

@@ -1,3 +1,4 @@
+const Memory = @import("../memory.zig");
 const Set = @import("../node_set.zig").Set;
 const Elementwise = @import("../../operations/elementwise.zig");
 const Reduction = @import("../../operations/reduction.zig");
@@ -6,17 +7,17 @@ const Semantic = @import("../../operations/semantic.zig");
 const Facts = @import("semantic.zig").Facts;
 const Coordinates = @import("coordinates.zig");
 
-pub fn FusionAnalysis(comptime capacity: Graph.Capacity) type {
+pub fn FusionAnalysis(comptime capacity: ?Graph.Capacity) type {
     return struct {
         const SemanticGraph = Graph.Graph(capacity, Semantic.Op);
         const GraphFacts = Facts(capacity);
-        const Result = FusionCandidates(capacity.max_nodes);
+        const Result = FusionCandidates(Memory.bound(capacity, "max_nodes"));
 
-        pub fn analyze(comptime semantic_graph: SemanticGraph, comptime analysis: GraphFacts) Result {
-            var candidates: Result = .{};
+        pub fn analyze(semantic_graph: SemanticGraph, analysis: GraphFacts) Result {
+            var candidates: Result = Memory.init(Result);
             candidates.add(.{
                 .regime = .unfused,
-                .regions = .{},
+                .regions = .workspace(.{}),
             });
 
             const discovered = select(semantic_graph, analysis);
@@ -38,53 +39,53 @@ pub fn FusionAnalysis(comptime capacity: Graph.Capacity) type {
 
         /// Keep reductions as separate specialized kernels. Search can combine
         /// these with discovered map groups or choose the shared traversal.
-        fn selectIndependentReductions(comptime graph: SemanticGraph, comptime analysis: GraphFacts) FusionSelection(capacity.max_nodes) {
-            var result: FusionSelection(capacity.max_nodes) = .{};
+        fn selectIndependentReductions(graph: SemanticGraph, analysis: GraphFacts) FusionSelection(Memory.bound(capacity, "max_nodes")) {
+            var result: FusionSelection(Memory.bound(capacity, "max_nodes")) = Memory.init(FusionSelection(Memory.bound(capacity, "max_nodes")));
             for (analysis.dependencies.topological_order[0..graph.node_ct]) |node_id| {
                 const descriptor = analysis.reductions[node_id] orelse continue;
                 const input_id = graph.input_refs[graph.nodes[node_id].?.input_start].?;
                 const region_id = result.region_count;
-                var group: Group(capacity.max_nodes) = .{
+                var group: Group(Memory.bound(capacity, "max_nodes")) = .{
                     .descriptor = descriptor,
                     .domain_tensor = input_id,
                     .anchor_tensor = input_id,
                     .emit_node = node_id,
                 };
                 const reduction_nodes = [_]?usize{node_id};
-                group.reduction_nodes = &reduction_nodes;
+                group.reduction_nodes = Memory.copy(?usize, &reduction_nodes);
                 group.reduction_count = 1;
                 group.members.set(node_id);
                 const frozen = group;
-                result.reduction_storage[region_id] = &frozen;
+                result.reduction_storage[region_id] = Memory.freeze(frozen);
                 result.node_region[node_id] = .{ .reduction = region_id };
                 result.region_count += 1;
             }
             return result;
         }
 
-        fn hasSelectedRegion(comptime graph: SemanticGraph, selection: FusionSelection(capacity.max_nodes)) bool {
+        fn hasSelectedRegion(graph: SemanticGraph, selection: FusionSelection(Memory.bound(capacity, "max_nodes"))) bool {
             for (selection.node_region[0..graph.node_ct]) |region| {
                 if (region != null) return true;
             }
             return false;
         }
 
-        fn select(comptime graph: SemanticGraph, comptime analysis: GraphFacts) FusionSelection(capacity.max_nodes) {
-            var result: FusionSelection(capacity.max_nodes) = .{};
-            var groups: [capacity.max_nodes]?Group(capacity.max_nodes) = @splat(null);
-            var first: [capacity.max_nodes]?usize = @splat(null);
-            var last: [capacity.max_nodes]?usize = @splat(null);
-            var next: [capacity.max_nodes]?usize = @splat(null);
+        fn select(graph: SemanticGraph, analysis: GraphFacts) FusionSelection(Memory.bound(capacity, "max_nodes")) {
+            var result: FusionSelection(Memory.bound(capacity, "max_nodes")) = Memory.init(FusionSelection(Memory.bound(capacity, "max_nodes")));
+            var groups: Memory.Array(?Group(Memory.bound(capacity, "max_nodes")), if (capacity) |c| c.max_nodes else null) = Memory.array(?Group(Memory.bound(capacity, "max_nodes")), if (capacity) |c| c.max_nodes else null, Memory.sizes().max_nodes, null);
+            var first: Memory.Array(?usize, if (capacity) |c| c.max_nodes else null) = Memory.array(?usize, if (capacity) |c| c.max_nodes else null, Memory.sizes().max_nodes, null);
+            var last: Memory.Array(?usize, if (capacity) |c| c.max_nodes else null) = Memory.array(?usize, if (capacity) |c| c.max_nodes else null, Memory.sizes().max_nodes, null);
+            var next: Memory.Array(?usize, if (capacity) |c| c.max_nodes else null) = Memory.array(?usize, if (capacity) |c| c.max_nodes else null, Memory.sizes().max_nodes, null);
             // Open-addressed signatures keep unrelated reduction domains out of
             // the group search. A signature can still own multiple groups when
             // dependencies prevent their outputs from being delayed together.
-            const bucket_count = capacity.max_nodes * 2 + 1;
-            var bucket_first: [bucket_count]?usize = @splat(null);
-            var next_group: [capacity.max_nodes]?usize = @splat(null);
-            var reduction_group: [capacity.max_nodes]?usize = @splat(null);
-            var visited: [capacity.max_nodes]usize = @splat(0);
-            var blocked_group: [capacity.max_nodes]usize = @splat(0);
-            var pending: [capacity.max_nodes]usize = undefined;
+            const bucket_count = Memory.size(capacity, "max_nodes") * 2 + 1;
+            var bucket_first: Memory.Array(?usize, if (capacity) |c| c.max_nodes * 2 + 1 else null) = Memory.array(?usize, if (capacity) |c| c.max_nodes * 2 + 1 else null, bucket_count, null);
+            var next_group: Memory.Array(?usize, if (capacity) |c| c.max_nodes else null) = Memory.array(?usize, if (capacity) |c| c.max_nodes else null, Memory.sizes().max_nodes, null);
+            var reduction_group: Memory.Array(?usize, if (capacity) |c| c.max_nodes else null) = Memory.array(?usize, if (capacity) |c| c.max_nodes else null, Memory.sizes().max_nodes, null);
+            var visited: Memory.Array(usize, if (capacity) |c| c.max_nodes else null) = Memory.array(usize, if (capacity) |c| c.max_nodes else null, Memory.sizes().max_nodes, 0);
+            var blocked_group: Memory.Array(usize, if (capacity) |c| c.max_nodes else null) = Memory.array(usize, if (capacity) |c| c.max_nodes else null, Memory.sizes().max_nodes, 0);
+            var pending: Memory.Array(usize, if (capacity) |c| c.max_nodes else null) = Memory.array(usize, if (capacity) |c| c.max_nodes else null, Memory.sizes().max_nodes, undefined);
 
             for (analysis.dependencies.topological_order[0..graph.node_ct]) |node_id| {
                 const descriptor = analysis.reductions[node_id] orelse continue;
@@ -157,7 +158,7 @@ pub fn FusionAnalysis(comptime capacity: Graph.Capacity) type {
 
             for (0..result.region_count) |region_id| {
                 var group = &groups[region_id].?;
-                var ids: [capacity.max_nodes]?usize = @splat(null);
+                var ids: Memory.Array(?usize, if (capacity) |c| c.max_nodes else null) = Memory.array(?usize, if (capacity) |c| c.max_nodes else null, Memory.sizes().max_nodes, null);
                 var cursor = first[region_id];
                 var count: usize = 0;
                 while (cursor) |node_id| {
@@ -165,8 +166,8 @@ pub fn FusionAnalysis(comptime capacity: Graph.Capacity) type {
                     count += 1;
                     cursor = next[node_id];
                 }
-                const reduction_nodes = ids[0..count].*;
-                group.reduction_nodes = &reduction_nodes;
+                const reduction_nodes = Memory.copy(?usize, ids[0..count]);
+                group.reduction_nodes = reduction_nodes;
                 var has_producer = false;
                 for (group.reduction_nodes[0..group.reduction_count]) |maybe_node_id| {
                     const node_id = maybe_node_id.?;
@@ -182,7 +183,7 @@ pub fn FusionAnalysis(comptime capacity: Graph.Capacity) type {
                 var folded = group.nodes.iterator();
                 while (folded.next()) |node_id| group.traffic_saved_bytes += analysis.tensor_bytes[graph.nodes[node_id].?.result] * 2;
                 const frozen = group.*;
-                result.reduction_storage[region_id] = &frozen;
+                result.reduction_storage[region_id] = Memory.freeze(frozen);
                 if (group.reduction_count == 1 and !has_producer) continue;
                 for (group.reduction_nodes[0..group.reduction_count]) |maybe_node_id| {
                     result.node_region[maybe_node_id.?] = .{ .reduction = region_id };
@@ -198,7 +199,7 @@ pub fn FusionAnalysis(comptime capacity: Graph.Capacity) type {
                 if (result.node_region[node_id] != null or analysis.pointwise[node_id] == null) continue;
                 if (hasUnassignedPointwiseConsumer(graph, analysis, result, node_id)) continue;
 
-                var group: MapGroup(capacity.max_nodes) = .{ .root_node = node_id };
+                var group: MapGroup(Memory.bound(capacity, "max_nodes")) = .{ .root_node = node_id };
                 group.nodes.set(node_id);
                 group.node_count = 1;
                 const root = graph.nodes[node_id].?;
@@ -220,7 +221,7 @@ pub fn FusionAnalysis(comptime capacity: Graph.Capacity) type {
                 }
                 const map_id = result.map_count;
                 const frozen = group;
-                result.map_storage[map_id] = &frozen;
+                result.map_storage[map_id] = Memory.freeze(frozen);
                 result.map_count += 1;
                 var members = group.nodes.iterator();
                 while (members.next()) |included_node| result.node_region[included_node] = .{ .map = map_id };
@@ -229,10 +230,10 @@ pub fn FusionAnalysis(comptime capacity: Graph.Capacity) type {
         }
 
         fn hasUnassignedPointwiseConsumer(
-            comptime graph: SemanticGraph,
-            comptime analysis: GraphFacts,
-            comptime selection: FusionSelection(capacity.max_nodes),
-            comptime producer_id: usize,
+            graph: SemanticGraph,
+            analysis: GraphFacts,
+            selection: FusionSelection(Memory.bound(capacity, "max_nodes")),
+            producer_id: usize,
         ) bool {
             const result_id = graph.nodes[producer_id].?.result;
             if (analysis.use_counts[result_id] != 1 or analysis.is_output[result_id]) return false;
@@ -245,12 +246,12 @@ pub fn FusionAnalysis(comptime capacity: Graph.Capacity) type {
         }
 
         fn markMapProducers(
-            comptime graph: SemanticGraph,
-            comptime analysis: GraphFacts,
-            comptime selection: FusionSelection(capacity.max_nodes),
-            comptime tensor_id: usize,
-            comptime consumer_tensor_id: usize,
-            group: *MapGroup(capacity.max_nodes),
+            graph: SemanticGraph,
+            analysis: GraphFacts,
+            selection: FusionSelection(Memory.bound(capacity, "max_nodes")),
+            tensor_id: usize,
+            consumer_tensor_id: usize,
+            group: *MapGroup(Memory.bound(capacity, "max_nodes")),
         ) void {
             const consumer_shape = graph.tensors[consumer_tensor_id].?.shape;
             const input_shape = graph.tensors[tensor_id].?.shape;
@@ -279,11 +280,11 @@ pub fn FusionAnalysis(comptime capacity: Graph.Capacity) type {
         }
 
         fn compatible(
-            comptime graph: SemanticGraph,
-            group: *const Group(capacity.max_nodes),
-            comptime descriptor: Reduction.Descriptor,
-            comptime input_id: usize,
-            comptime anchor: usize,
+            graph: SemanticGraph,
+            group: *const Group(Memory.bound(capacity, "max_nodes")),
+            descriptor: Reduction.Descriptor,
+            input_id: usize,
+            anchor: usize,
         ) bool {
             if (group.descriptor.axes != descriptor.axes or
                 group.descriptor.keep_dims != descriptor.keep_dims or
@@ -301,7 +302,7 @@ pub fn FusionAnalysis(comptime capacity: Graph.Capacity) type {
         }
 
         fn signatureHash(
-            comptime graph: SemanticGraph,
+            graph: SemanticGraph,
             descriptor: Reduction.Descriptor,
             input_id: usize,
             anchor: usize,
@@ -320,10 +321,10 @@ pub fn FusionAnalysis(comptime capacity: Graph.Capacity) type {
         }
 
         fn markFoldedProducers(
-            comptime graph: SemanticGraph,
-            comptime analysis: GraphFacts,
-            comptime tensor_id: usize,
-            folded: *Set(capacity.max_nodes),
+            graph: SemanticGraph,
+            analysis: GraphFacts,
+            tensor_id: usize,
+            folded: *Set(Memory.bound(capacity, "max_nodes")),
         ) bool {
             const producer_id = switch (graph.tensors[tensor_id].?.origin) {
                 .node => |id| id,
@@ -357,14 +358,14 @@ pub const FusionRegime = enum {
     independent,
 };
 
-pub fn FusionCandidate(comptime node_count: usize) type {
+pub fn FusionCandidate(comptime node_count: ?usize) type {
     return struct {
         regime: FusionRegime,
         regions: FusionSelection(node_count),
     };
 }
 
-pub fn FusionCandidates(comptime node_count: usize) type {
+pub fn FusionCandidates(comptime node_count: ?usize) type {
     return struct {
         const Self = @This();
         pub const max_count = 3;
@@ -379,11 +380,18 @@ pub fn FusionCandidates(comptime node_count: usize) type {
     };
 }
 
-pub fn FusionSelection(comptime node_count: usize) type {
+pub fn FusionSelection(comptime node_count: ?usize) type {
     return struct {
-        reduction_storage: [node_count]?*const Group(node_count) = @splat(null),
-        map_storage: [node_count]?*const MapGroup(node_count) = @splat(null),
-        node_region: [node_count]?FusionRegionRef = @splat(null),
+        pub fn workspace(value: @This()) @This() {
+            var result = value;
+            result.reduction_storage = Memory.array(?*const Group(node_count), node_count, Memory.sizes().max_nodes, null);
+            result.map_storage = Memory.array(?*const MapGroup(node_count), node_count, Memory.sizes().max_nodes, null);
+            result.node_region = Memory.array(?FusionRegionRef, node_count, Memory.sizes().max_nodes, null);
+            return result;
+        }
+        reduction_storage: Memory.Array(?*const Group(node_count), node_count) = if ((node_count) != null) @splat(null) else &.{},
+        map_storage: Memory.Array(?*const MapGroup(node_count), node_count) = if ((node_count) != null) @splat(null) else &.{},
+        node_region: Memory.Array(?FusionRegionRef, node_count) = if ((node_count) != null) @splat(null) else &.{},
         region_count: usize = 0,
         map_count: usize = 0,
     };
@@ -391,7 +399,7 @@ pub fn FusionSelection(comptime node_count: usize) type {
 
 pub const FusionRegionRef = union(enum) { reduction: usize, map: usize };
 
-pub fn MapGroup(comptime node_count: usize) type {
+pub fn MapGroup(comptime node_count: ?usize) type {
     return struct {
         root_node: usize,
         traffic_saved_bytes: u128 = 0,
@@ -400,7 +408,7 @@ pub fn MapGroup(comptime node_count: usize) type {
     };
 }
 
-pub fn Group(comptime node_count: usize) type {
+pub fn Group(comptime node_count: ?usize) type {
     return struct {
         descriptor: Reduction.Descriptor,
         members: Set(node_count) = .{},

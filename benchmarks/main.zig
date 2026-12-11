@@ -1,5 +1,4 @@
 const std = @import("std");
-const internal = @import("zgc_internal");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const Workload = @import("benchmark_case");
@@ -30,12 +29,13 @@ pub fn main(init: std.process.Init) !void {
     );
     if (build_options.results_file.len != 0) {
         try appendResultIndex(init, .{
-            .schema_version = 2,
+            .schema_version = 3,
             .workload = Workload.ZgcBenchmark.name,
             .optimization_mode = @tagName(builtin.mode),
             .environment = .{
                 .operating_system = @tagName(builtin.target.os.tag),
-                .architecture = @tagName(builtin.target.cpu.arch),
+                .architecture = try hostArchitecture(init.arena.allocator()),
+                .target_architecture = @tagName(builtin.target.cpu.arch),
                 .cpu_model = builtin.target.cpu.model.name,
                 .zig_version = builtin.zig_version_string,
             },
@@ -49,11 +49,30 @@ pub fn main(init: std.process.Init) !void {
             },
             .zgc = benchmarkRecord(Workload.ZgcBenchmark, zgc_result),
             .direct = benchmarkRecord(Workload.DirectBenchmark, direct_result),
-            .calibration = calibrationRecord(Workload.ZgcBenchmark.CompiledExecutable, zgc_result.average_ns),
             .direct_over_zgc = speed_ratio,
         });
         std.debug.print("  JSON record    {s}\n", .{build_options.results_file});
     }
+}
+
+fn hostArchitecture(allocator: std.mem.Allocator) ![]const u8 {
+    switch (builtin.os.tag) {
+        .macos => {
+            // uname reports x86_64 for a process running under Rosetta.
+            var arm64: c_int = 0;
+            var len: usize = @sizeOf(c_int);
+            if (std.c.sysctlbyname("hw.optional.arm64", &arm64, &len, null, 0) == 0 and arm64 != 0) {
+                return "aarch64";
+            }
+        },
+        .linux => {},
+        else => return "unknown",
+    }
+
+    const machine = std.posix.uname();
+    const architecture = std.mem.sliceTo(&machine.machine, 0);
+    if (std.mem.eql(u8, architecture, "arm64")) return "aarch64";
+    return allocator.dupe(u8, architecture);
 }
 
 const BenchmarkResult = struct {
@@ -70,42 +89,10 @@ const BenchmarkResult = struct {
     samples_ns: [run_count]f64,
 };
 
-const TrafficRecord = struct {
-    estimated_bytes_read: u128,
-    estimated_bytes_written: u128,
-};
-
-const MemoryRecord = struct {
-    planned_peak_bytes: usize,
-    persistent_bytes: usize,
-    scratch_bytes: usize,
-    runtime_state_bytes: usize,
-};
-
-const CostRecord = struct {
-    estimated_runtime_work: u128,
-    arithmetic_work: u128,
-    access_work: u128,
-    register_pressure_work: u128,
-    transfer_work: u128,
-    traffic: TrafficRecord,
-    memory: MemoryRecord,
-    code_size_units: usize,
-};
-
 const SelectionRecord = struct {
     target: []const u8,
-    frontier_index: usize,
-    automatic_frontier_index: usize,
-    frontier_count: usize,
-    forced: bool,
-    origin: []const u8,
-    schedule: []const u8,
-    fusion: []const u8,
-    layout: []const u8,
-    remap: []const u8,
+    requested_frontier_index: ?usize,
     node_count: usize,
-    cost: CostRecord,
     structure: StructureRecord,
 };
 
@@ -161,11 +148,6 @@ const BenchmarkRecord = struct {
     iterations_per_sample: usize,
     work_items_per_second: f64,
     logical_gib_per_second: f64,
-};
-
-const CalibrationRecord = struct {
-    observed_ns_per_work_unit: ?f64,
-    estimated_traffic_gib_per_second: f64,
 };
 
 fn runBenchmark(comptime Selected: type, init: std.process.Init) !BenchmarkResult {
@@ -271,83 +253,8 @@ fn runBenchmark(comptime Selected: type, init: std.process.Init) !BenchmarkResul
     }
     if (comptime @hasDecl(Selected, "CompiledExecutable")) {
         const Executable = Selected.CompiledExecutable;
-        const choice = Executable.selected_executable_candidate;
-        const cost = choice.cost;
-        const estimated_traffic_bytes = cost.memory_traffic.bytes_read + cost.memory_traffic.bytes_written;
-        const implied_traffic_gib_per_second = @as(f64, @floatFromInt(estimated_traffic_bytes)) /
-            average_ns * std.time.ns_per_s / (1024 * 1024 * 1024);
-        std.debug.print(
-            "  executable     {s} | schedule {s} | fusion {s} | layout {s} | remap {s} | {d} nodes\n",
-            .{
-                @tagName(choice.origin),
-                @tagName(choice.schedule),
-                regimeName(choice.fusion_regime),
-                regimeName(choice.layout_regime),
-                regimeName(choice.remap_regime),
-                Executable.program.node_ct,
-            },
-        );
-        std.debug.print(
-            "  selection      {s} | frontier index {d}/{d}{s}\n",
-            .{
-                @tagName(Executable.selection_options.target),
-                Executable.selected_executable_candidate_index,
-                Executable.executable_candidate_frontier.count,
-                if (Executable.selection_options.frontier_index != null) " (forced)" else "",
-            },
-        );
+        std.debug.print("  executable     {d} invocations | selection {s}\n", .{ Executable.program.node_ct, build_options.optimization_target });
         std.debug.print("  fingerprint    exec-v1-{x:0>16}\n", .{Executable.structural_fingerprint});
-        if (comptime build_options.show_frontier) {
-            inline for (Executable.executable_candidate_frontier.candidates[0..Executable.executable_candidate_frontier.count], 0..) |entry, index| {
-                const candidate = entry.?;
-                std.debug.print(
-                    "    [{d}] {s} | schedule {s} | fusion {s} | layout {s} | remap {s} | work {d} | peak {d} B | code {d} | exec-v1-{x:0>16}\n",
-                    .{
-                        index,
-                        @tagName(candidate.origin),
-                        @tagName(candidate.schedule),
-                        regimeName(candidate.fusion_regime),
-                        regimeName(candidate.layout_regime),
-                        regimeName(candidate.remap_regime),
-                        candidate.cost.estimated_runtime_work,
-                        candidate.cost.peak_memory_bytes,
-                        candidate.cost.code_size_units,
-                        internal.analysis.fingerprint.executable(candidate.executable),
-                    },
-                );
-            }
-        }
-        std.debug.print(
-            \\  cost estimate  {d} work units | arithmetic {d} | access {d} | registers {d} | transfer {d}
-            \\  traffic est.   read {d} B | write {d} B | {d:.3} GiB/s implied by latency
-            \\  storage plan   peak {d} B | persistent {d} B | scratch {d} B | runtime state {d} B
-            \\  code estimate  {d} units
-            \\
-        , .{
-            cost.estimated_runtime_work,
-            cost.arithmetic_work,
-            cost.access_work,
-            cost.register_pressure_work,
-            cost.transfer_work,
-            cost.memory_traffic.bytes_read,
-            cost.memory_traffic.bytes_written,
-            implied_traffic_gib_per_second,
-            cost.peak_memory_bytes,
-            cost.persistent_memory_bytes,
-            cost.scratch_memory_bytes,
-            @sizeOf(Executable.Runtime),
-            cost.code_size_units,
-        });
-        if (cost.estimated_runtime_work != 0) {
-            std.debug.print(
-                "  calibration    {d:.3} ns observed / {d} work units = {d:.6} ns/unit\n",
-                .{
-                    average_ns,
-                    cost.estimated_runtime_work,
-                    average_ns / @as(f64, @floatFromInt(cost.estimated_runtime_work)),
-                },
-            );
-        }
     }
     std.debug.print("\n", .{});
     return .{
@@ -366,38 +273,10 @@ fn runBenchmark(comptime Selected: type, init: std.process.Init) !BenchmarkResul
 }
 
 fn selectionRecord(comptime Executable: type) SelectionRecord {
-    const choice = Executable.selected_executable_candidate;
-    const cost = choice.cost;
     return .{
-        .target = @tagName(Executable.selection_options.target),
-        .frontier_index = Executable.selected_executable_candidate_index,
-        .automatic_frontier_index = Executable.executable_candidate_frontier.bestIndex(Executable.selection_options.target),
-        .frontier_count = Executable.executable_candidate_frontier.count,
-        .forced = Executable.selection_options.frontier_index != null,
-        .origin = @tagName(choice.origin),
-        .schedule = @tagName(choice.schedule),
-        .fusion = regimeName(choice.fusion_regime),
-        .layout = regimeName(choice.layout_regime),
-        .remap = regimeName(choice.remap_regime),
+        .target = build_options.optimization_target,
+        .requested_frontier_index = if (build_options.frontier_index == std.math.maxInt(usize)) null else build_options.frontier_index,
         .node_count = Executable.program.node_ct,
-        .cost = .{
-            .estimated_runtime_work = cost.estimated_runtime_work,
-            .arithmetic_work = cost.arithmetic_work,
-            .access_work = cost.access_work,
-            .register_pressure_work = cost.register_pressure_work,
-            .transfer_work = cost.transfer_work,
-            .traffic = .{
-                .estimated_bytes_read = cost.memory_traffic.bytes_read,
-                .estimated_bytes_written = cost.memory_traffic.bytes_written,
-            },
-            .memory = .{
-                .planned_peak_bytes = cost.peak_memory_bytes,
-                .persistent_bytes = cost.persistent_memory_bytes,
-                .scratch_bytes = cost.scratch_memory_bytes,
-                .runtime_state_bytes = @sizeOf(Executable.Runtime),
-            },
-            .code_size_units = cost.code_size_units,
-        },
         .structure = structureRecord(Executable),
     };
 }
@@ -563,19 +442,6 @@ fn benchmarkRecord(comptime Selected: type, result: BenchmarkResult) BenchmarkRe
     };
 }
 
-fn calibrationRecord(comptime Executable: type, average_ns: f64) CalibrationRecord {
-    const cost = Executable.selected_executable_candidate.cost;
-    const estimated_traffic = cost.memory_traffic.bytes_read + cost.memory_traffic.bytes_written;
-    return .{
-        .observed_ns_per_work_unit = if (cost.estimated_runtime_work == 0)
-            null
-        else
-            average_ns / @as(f64, @floatFromInt(cost.estimated_runtime_work)),
-        .estimated_traffic_gib_per_second = @as(f64, @floatFromInt(estimated_traffic)) /
-            average_ns * std.time.ns_per_s / (1024 * 1024 * 1024),
-    };
-}
-
 fn appendResultIndex(init: std.process.Init, record: anytype) !void {
     const allocator = init.gpa;
     const record_json = try std.json.Stringify.valueAlloc(allocator, record, .{});
@@ -616,10 +482,6 @@ fn writeNewResultIndex(init: std.process.Init, record_json: []const u8) !void {
         .sub_path = build_options.results_file,
         .data = output.written(),
     });
-}
-
-fn regimeName(comptime regime: anytype) []const u8 {
-    return if (regime) |value| @tagName(value) else "none";
 }
 
 fn calibrateIterations(

@@ -1,3 +1,4 @@
+const Memory = @import("memory.zig");
 const ProgramBuilder = @import("program_builder.zig").Builder;
 const Graph = @import("../core/graph.zig");
 const Tensor = @import("../core/tensor.zig");
@@ -15,58 +16,72 @@ pub const Kind = enum {
     existing,
 };
 
-pub fn Schedule(comptime capacity: Graph.Capacity) type {
+pub fn Schedule(comptime capacity: ?Graph.Capacity) type {
     return struct {
+        pub fn workspace(value: @This()) @This() {
+            var result = value;
+            result.node_ids = Memory.array(usize, if (capacity) |c| c.max_nodes else null, Memory.sizes().max_nodes, 0);
+            return result;
+        }
         kind: Kind,
-        node_ids: [capacity.max_nodes]usize = @splat(0),
+        node_ids: Memory.Array(usize, if (capacity) |c| c.max_nodes else null) = if (capacity != null) @splat(0) else &.{},
         node_count: usize = 0,
     };
 }
 
 /// Produce schedules from the already analyzed dependency graph when available.
-pub fn Scheduling(comptime capacity: Graph.Capacity) type {
+pub fn Scheduling(comptime capacity: ?Graph.Capacity) type {
     return struct {
         const SemanticGraph = Graph.Graph(capacity, Semantic.Op);
         pub const variant_count = 3;
 
-        pub fn enumerate(comptime graph: SemanticGraph) [variant_count]Schedule(capacity) {
+        pub fn enumerate(graph: SemanticGraph) [variant_count]Schedule(capacity) {
             return enumerateWithDependencies(graph, Traversal.Dependencies(capacity).build(graph));
         }
 
-        pub fn enumerateWithDependencies(comptime graph: SemanticGraph, comptime dependencies: Traversal.Dependencies(capacity)) [variant_count]Schedule(capacity) {
+        pub fn enumerateWithDependencies(graph: SemanticGraph, dependencies: Traversal.Dependencies(capacity)) [variant_count]Schedule(capacity) {
             return enumerateWithDependenciesLimited(graph, dependencies, variant_count);
         }
 
-        pub fn enumerateWithDependenciesLimited(comptime graph: SemanticGraph, comptime dependencies: Traversal.Dependencies(capacity), comptime count: usize) [count]Schedule(capacity) {
+        pub fn enumerateWithDependenciesLimited(graph: SemanticGraph, dependencies: Traversal.Dependencies(capacity), comptime count: usize) [count]Schedule(capacity) {
             return Scheduler(capacity, SemanticGraph).enumerate(graph, dependencies, count);
+        }
+        pub fn enumerateRuntime(graph: SemanticGraph, dependencies: Traversal.Dependencies(capacity), count: usize) []const Schedule(capacity) {
+            const schedules = Scheduler(capacity, SemanticGraph).enumerate(graph, dependencies, 3);
+            return Memory.copy(Schedule(capacity), schedules[0..count]);
         }
     };
 }
 
 /// Reorder a completed physical plan without changing its invocations or
 /// physical tensor choices.
-pub fn ExecutableScheduling(comptime capacity: Graph.Capacity) type {
+pub fn ExecutableScheduling(comptime capacity: ?Graph.Capacity) type {
     return struct {
         const Program = ProgramFactory(capacity, Execution.Op);
         const ScheduleType = Schedule(capacity);
 
         pub const variant_count = 3;
 
-        pub fn enumerate(comptime program: Program) [variant_count]ScheduleType {
+        pub fn enumerate(program: Program) [variant_count]ScheduleType {
             return enumerateLimited(program, variant_count);
         }
 
-        pub fn enumerateLimited(comptime program: Program, comptime count: usize) [count]ScheduleType {
+        pub fn enumerateLimited(program: Program, comptime count: usize) [count]ScheduleType {
             const dependencies = Traversal.Dependencies(capacity).build(program);
             return Scheduler(capacity, Program).enumerate(program, dependencies, count);
         }
 
-        pub fn apply(comptime program: Program, comptime schedule: ScheduleType) Program {
-            return comptime blk: {
+        pub fn enumerateRuntime(program: Program, count: usize) []const ScheduleType {
+            const schedules = enumerateLimited(program, 3);
+            return Memory.copy(ScheduleType, schedules[0..count]);
+        }
+
+        pub fn apply(program: Program, schedule: ScheduleType) Program {
+            return blk: {
                 var identity = schedule.node_count == program.node_ct;
                 for (schedule.node_ids[0..schedule.node_count], 0..) |id, index| identity = identity and id == index;
                 if (identity) break :blk program;
-                var builder: ProgramBuilder(capacity, Execution.Op) = .{};
+                var builder: ProgramBuilder(capacity, Execution.Op) = Memory.init(ProgramBuilder(capacity, Execution.Op));
                 for (schedule.node_ids[0..schedule.node_count]) |id| {
                     const node = program.nodes[id].?;
                     builder.append(
@@ -82,13 +97,15 @@ pub fn ExecutableScheduling(comptime capacity: Graph.Capacity) type {
 }
 
 /// One edge index and one reverse critical-work traversal serve all policies.
-fn Scheduler(comptime capacity: Graph.Capacity, comptime Representation: type) type {
+fn Scheduler(comptime capacity: ?Graph.Capacity, comptime Representation: type) type {
     return struct {
         const Dependencies = Traversal.Dependencies(capacity);
         const ScheduleType = Schedule(capacity);
 
-        fn enumerate(comptime graph: Representation, comptime dependencies: Dependencies, comptime count: usize) [count]ScheduleType {
-            if (count < 1 or count > 3) @compileError("schedule allowance must be between one and three");
+        fn enumerate(graph: Representation, dependencies: Dependencies, comptime count: usize) [count]ScheduleType {
+            const size_scope = if (capacity == null) Memory.SizeScope.enter(graph.sizes()) else {};
+            defer if (capacity == null) size_scope.leave();
+            if (count < 1 or count > 3) Memory.fail("schedule allowance must be between one and three");
             const baseline: ScheduleType = .{
                 .kind = if (@hasField(Representation, "output_refs")) .existing else .semantic,
                 .node_ids = dependencies.topological_order,
@@ -96,16 +113,16 @@ fn Scheduler(comptime capacity: Graph.Capacity, comptime Representation: type) t
             };
             if (count == 1) return .{baseline};
 
-            var uses: [capacity.max_tensors]usize = @splat(0);
-            var is_output: [capacity.max_tensors]bool = @splat(false);
+            var uses: Memory.Array(usize, if (capacity) |c| c.max_tensors else null) = Memory.array(usize, if (capacity) |c| c.max_tensors else null, Memory.sizes().max_tensors, 0);
+            var is_output: Memory.Array(bool, if (capacity) |c| c.max_tensors else null) = Memory.array(bool, if (capacity) |c| c.max_tensors else null, Memory.sizes().max_tensors, false);
             for (graph.outputs[0..graph.output_ct]) |output| is_output[output.?] = true;
-            var released: [capacity.max_tensors]i128 = @splat(0);
+            var released: Memory.Array(i128, if (capacity) |c| c.max_tensors else null) = Memory.array(i128, if (capacity) |c| c.max_tensors else null, Memory.sizes().max_tensors, 0);
             for (0..graph.tensor_ct) |id| {
                 uses[id] = dependencies.consumer_offsets[id + 1] - dependencies.consumer_offsets[id];
                 const info = graph.tensors[id].?;
                 if (info.storage_tensor == id and !is_output[id]) released[id] = @intCast(info.shape.elementCount() * info.dtype.byteSize());
             }
-            var pressure: [capacity.max_nodes]i128 = @splat(0);
+            var pressure: Memory.Array(i128, if (capacity) |c| c.max_nodes else null) = Memory.array(i128, if (capacity) |c| c.max_nodes else null, Memory.sizes().max_nodes, 0);
             for (graph.nodes[0..graph.node_ct], 0..) |entry, id| {
                 const node = entry.?;
                 for (0..node.input_count) |input| {
@@ -118,9 +135,9 @@ fn Scheduler(comptime capacity: Graph.Capacity, comptime Representation: type) t
                     if (info.storage_tensor == tensor_id) pressure[id] -= @intCast(info.shape.elementCount() * info.dtype.byteSize());
                 }
             }
-            const memory = prioritized(graph, &dependencies, .memory_pressure, pressure, uses, &released);
+            const memory = prioritized(graph, &dependencies, .memory_pressure, pressure, uses, released[0..]);
             if (count == 2) return .{ baseline, memory };
-            var critical: [capacity.max_nodes]u128 = @splat(0);
+            var critical: Memory.Array(u128, if (capacity) |c| c.max_nodes else null) = Memory.array(u128, if (capacity) |c| c.max_nodes else null, Memory.sizes().max_nodes, 0);
             var reverse = dependencies.node_count;
             while (reverse > 0) {
                 reverse -= 1;
@@ -136,27 +153,27 @@ fn Scheduler(comptime capacity: Graph.Capacity, comptime Representation: type) t
                 critical[id] = own + successor;
             }
 
-            return .{ baseline, memory, prioritized(graph, &dependencies, .critical_path, critical, uses, &released) };
+            return .{ baseline, memory, prioritized(graph, &dependencies, .critical_path, critical, uses, released[0..]) };
         }
 
         fn prioritized(
-            comptime graph: Representation,
+            graph: Representation,
             dependencies: *const Dependencies,
             comptime kind: Kind,
             scores: anytype,
-            initial_uses: [capacity.max_tensors]usize,
-            released: *const [capacity.max_tensors]i128,
+            initial_uses: Memory.Array(usize, if (capacity) |c| c.max_tensors else null),
+            released: []const i128,
         ) ScheduleType {
             const Score = if (kind == .critical_path) u128 else i128;
-            var ready: ReadyQueue(capacity.max_nodes, Score) = .{ .scores = scores };
-            var incoming = dependencies.incoming;
-            var uses = initial_uses;
+            var ready = ReadyQueue(Memory.bound(capacity, "max_nodes"), Score).workspace(.{ .scores = if (capacity == null) Memory.mutableCopy(Score, scores) else scores });
+            var incoming = if (capacity == null) Memory.mutableCopy(usize, dependencies.incoming) else dependencies.incoming;
+            var uses = if (capacity == null) Memory.mutableCopy(usize, initial_uses) else initial_uses;
             for (0..graph.node_ct) |id| if (incoming[id] == 0) {
                 ready.push(id);
             };
-            var schedule: ScheduleType = .{ .kind = kind };
+            var schedule = ScheduleType.workspace(.{ .kind = kind });
             while (schedule.node_count < graph.node_ct) {
-                if (ready.count == 0) @compileError("graph contains a dependency cycle");
+                if (ready.count == 0) Memory.fail("graph contains a dependency cycle");
                 const id = ready.pop();
                 schedule.node_ids[schedule.node_count] = id;
                 schedule.node_count += 1;
@@ -185,22 +202,22 @@ fn Scheduler(comptime capacity: Graph.Capacity, comptime Representation: type) t
     };
 }
 
-pub fn Reference(comptime capacity: Graph.Capacity) type {
+pub fn Reference(comptime capacity: ?Graph.Capacity) type {
     return struct {
         const SemanticGraph = Graph.Graph(capacity, Semantic.Op);
         const Program = ProgramFactory(capacity, Execution.Op);
         const ScheduleType = Schedule(capacity);
 
-        pub fn plan(comptime graph: SemanticGraph, comptime schedule: ScheduleType) Program {
-            return comptime blk: {
-                var builder: ProgramBuilder(capacity, Execution.Op) = .{};
+        pub fn plan(graph: SemanticGraph, schedule: ScheduleType) Program {
+            return blk: {
+                var builder: ProgramBuilder(capacity, Execution.Op) = Memory.init(ProgramBuilder(capacity, Execution.Op));
                 for (schedule.node_ids[0..schedule.node_count]) |semantic_node_id| {
                     const node = graph.nodes[semantic_node_id].?;
                     const op: Execution.Op = switch (node.op) {
                         .view => |view| .{ .view = view },
                         .compute => |compute| .{ .compute = .{ .direct = compute } },
                     };
-                    builder.append(op, graph.input_refs[node.input_start..][0..node.input_count], &.{node.result});
+                    builder.append(op, graph.input_refs[node.input_start..][0..node.input_count], &[_]usize{node.result});
                 }
                 break :blk builder.finish(graph);
             };
@@ -263,7 +280,7 @@ test "semantic schedules follow dependencies rather than node identifiers" {
     };
 
     const schedules = Scheduling(capacity).enumerate(graph);
-    inline for (schedules) |schedule| {
+    for (schedules) |schedule| {
         try std.testing.expectEqualSlices(usize, &.{ 1, 0 }, schedule.node_ids[0..schedule.node_count]);
     }
 }

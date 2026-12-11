@@ -1,18 +1,18 @@
 # Architecture
 
-ZGC specializes a statically defined tensor program into an executable Zig
-model type. Definition bounds make compile-time storage possible; a counting
-pass then removes unused capacity before the graph and model are materialized.
+ZGC compiles semantic ZGIR into executable ZGIR, then specializes the selected
+program into an artifact. Semantic ZGIR records the tensor computation;
+executable ZGIR records its kernels, schedule, layouts, bindings, and storage.
 
 ```text
 typed model function
         │
         ▼
-DefinitionBuilder ──► completed definition
+Builder ───────────► semantic ZGIR document
                             │
                             ▼
-                      Construction
-                exact capacities + raw graph
+                    Semantic ZGIR reader
+                 indexed graph for analysis
                             │
                             ▼
                   SemanticValidation
@@ -46,43 +46,36 @@ DefinitionBuilder ──► completed definition
                 Pareto pruning and selection
                             │
                             ▼
-                    Executable type with Program and Runtime
+                    Executable ZGIR
+                            │
+                            ▼
+                 Zig specialization and artifact emission
 ```
 
-Calling `definition.executable()` performs every stage after definition. Counting
-and compiler-analysis steps are internal implementation details and are not
-exported as public graph-building APIs.
-
-[Comptime diagnostics](compile-diagnostics.md) provide optional stage logs and
-intentional checkpoints for investigating compiler time and memory use.
+`zgc compile` runs the complete pipeline. `extract`, `optimize`, and `emit`
+expose its stages separately; see [compiler commands](compiler.md).
 
 ## Definition
 
-`DefinitionBuilder` is the front end. Its operation
+`Builder` is the front end. Its operation
 methods consume and return the concrete `Value` type, whose metadata contains
 an ID, dtype, and `Shape`. Build shapes retain their literal dimensions
 without imposing a maximum rank.
 
 Named sources are introduced through `builder.sources(SourceKey)`. `SourceKey`
 must be an enum, giving every input, parameter, or constant a stable
-compile-time index without specializing the builder itself. The builder records
-that type when the source facade is requested. Definitions without sources do
+index without specializing the builder itself. Definitions without sources do
 not need to declare an empty source enum.
 
-The concrete builder appends nodes, tensors, input references, and outputs into
-64-entry chunks. Each collection keeps a writable tail and immutable completed
-chunks, so appending does not concatenate the graph's existing arrays. Each
-collection has a logical maximum of `DefinitionBuilder.max_size` (`maxInt(u32)`);
-that maximum does not reserve backing storage. Source-name tables use the same
-limit and are supplied once when sources are initialized. `finish()` flattens the
-populated entries into exact-sized definition arrays and records the maximum
-tensor rank. Builder copies can be extended independently, and later appends
-leave previously finished definitions unchanged.
+The builder appends nodes, tensors, input references, and outputs into growable
+collections owned by the caller's arena. Shapes, operation attributes, and embedded
+source bytes are copied into that arena. Graph sizes and dimensions are ordinary
+runtime values. `finish()` returns a semantic ZGIR document borrowing the completed
+collections; finish construction and configuration before consuming the document.
 
-The public definition representation lives in `frontend/`. Completed
-definitions cross into `compiler/`, where construction produces the semantic
-graph. Shared graph, tensor, generated-model, and inspection representations
-live in `core/`.
+The public semantic representation lives in `ir/`. The build runner constructs
+and writes semantic ZGIR, then invokes the compiler. Shared graph, tensor,
+generated-model, and inspection representations live in `core/`.
 
 Optional extensions under `zgc.ext`, such as `zgc.ext.nn` and `zgc.ext.img`,
 build on this same front end. Neural-network layers expand into core sources
@@ -98,36 +91,31 @@ The definition records:
 - inferred dtype and shape metadata;
 - graph outputs.
 
-Operation inputs are validated while operations are added. `finish()`
-derives the exact node, tensor, input-reference, output, and maximum-rank
-capacities and returns the specialized immutable definition value.
+Operation inputs are validated while operations are added. The completed semantic
+ZGIR contains operation records, logical tensor shapes and dtypes, source identities,
+references, and outputs. It contains no physical strides or storage aliases.
 
 ## Construction and analysis
 
-The counting step reads the completed definition and derives exact graph
-capacities. In particular, the graph's rank capacity is the largest rank
-actually used, rather than the definition's rank bound. Source storage uses
-direct enum indexing, so its capacity is the highest referenced source index
-plus one.
+The completed semantic graph supplies node, tensor, reference, output, and
+rank counts for the initial workspaces. Collections grow when construction
+adds records. After semantic optimization, analysis uses the completed live
+graph; scheduling and storage planning use each completed executable program.
+Source IDs remain direct indices, including any unused positions.
 
-After semantic optimization, finalization rebuilds the graph using its actual
-node, tensor, input-reference, output, source-slot, and rank counts. Analysis and
-search use those canonical capacities rather than the original definition's
-sizes. Source IDs remain stable, so holes below the highest live source index
-remain present. Forward provenance maps retain raw graph dimensions; reverse
-maps contain exactly the optimized node and tensor counts.
+Semantic optimization eliminates unreachable nodes and tensors and updates the
+active counts. Source IDs remain stable, including holes below the highest live
+source index. Provenance maps relate the input graph to the optimized graph.
 
-Search candidates share the canonical semantic capacity while they are compared.
-After selection, the executable is finalized again, including its exact output
-reference count. `Executable.internal_capacity` describes that selected program;
-`raw_capacity` and `semantic_capacity` describe the earlier stages. Compiler
-internals inspecting `semantic_graph` should use `semantic_capacity`.
+Search candidates share immutable semantic metadata while they are compared.
+The selected program is exported as executable ZGIR. Artifact specialization
+uses its active invocation and tensor counts to construct exact-sized storage.
 
-Graph construction records a raw semantic graph in definition order. Compute
-results initially use canonical dense storage. View operations preserve their
-source storage tensor and derive aliasing shape and strides from that semantic
-layout. Semantic validation checks operation shapes, dtypes, and view aliases
-before analysis relies on them.
+Shared compiler preparation reads semantic ZGIR from any frontend and constructs
+the indexed analysis graph. Compute results initially use canonical dense
+storage. View operations derive aliases and strides in dependency order.
+Semantic validation checks operation shapes, dtypes, and view aliases before
+analysis relies on them.
 
 Semantic optimization canonicalizes identity and composed views, flattens
 compatible nested concatenations, folds scalar expressions and conservative
@@ -182,14 +170,14 @@ completed candidates on a Pareto frontier and applies deterministic
 tie-breaking. When the frontier is full, a stronger incomparable candidate may
 replace the weakest retained candidate. Equal-cost physical choices favor
 analyzed fusion, propagated layouts, and composed remaps. The selected
-candidate becomes the active executable. Capacity compaction preserves its
-validated operations and reuses its lifetime, output binding, and storage
-plans; it does not validate or allocate the selected program again.
+candidate is exported as executable ZGIR with its validated operations,
+lifetimes, output bindings, and storage plan. Backend specialization uses these
+completed records without repeating candidate search or memory planning.
 
 Semantic compute nodes use the operation representation in `operations/`.
 Executable compute nodes retain unchanged operations as `direct` semantic
 operations. Specialized computation uses a `KernelPlan` classified as map,
-reduction, or contraction. Plans contain compile-time data only;
+reduction, or contraction. Plans contain data consumed as constants by the backend;
 `ExecutableCompute` dispatches them to their kernel family. Matmul lowers to a
 contraction plan. Map regions combine single-consumer pointwise
 expressions into one traversal and also represent pure transfers over a shared
@@ -207,20 +195,16 @@ lowering rather than dispatched per element at runtime. Composed segments use
 SIMD on compatible contiguous inner runs. Short tails and incompatible static
 strides use the scalar evaluator selected at compile time.
 
-The semantic graph stores fixed arrays of nodes, tensor metadata, flattened
-input references, outputs, and sources. An `Executable` stores a fixed
+The semantic graph stores allocator-backed collections of nodes, tensor metadata,
+flattened input references, outputs, and sources. Executable ZGIR records a selected
 sequence of invocations with flattened input and output references. An
 invocation may name multiple outputs, allowing sibling reductions to share one
 traversal without representing secondary stores as no-op nodes.
 
-The generated model retains `raw_graph`, the compact `semantic_graph`, semantic
-rewrite provenance, the active `executable`, the generic
-`reference_executable_candidate`, the
-`executable_candidate_frontier`, and `selected_executable_candidate` as
-compile-time inspection metadata. Fusion, layout, remap, and generated
-executable candidate counts are also retained. The selected program is
-validated before compaction and provides mutable and read-only tensor view types
-whose shape, strides, base offset, element count, and layout traits are
+The generated model retains the selected executable, source and output metadata,
+lifetimes, and memory plan. Semantic graphs, rewrite provenance, and the search
+frontier remain in the compiler. The backend constructs mutable and read-only tensor
+view types whose shape, strides, base offset, element count, and layout traits are
 compile-time properties.
 
 ## Memory planning and model generation
@@ -249,7 +233,7 @@ The model API provides:
 - `run()` to execute the selected statically scheduled program;
 - `outputView(index)` to retrieve a typed read-only view.
 
-The internal inspector consumes the model's compile-time graph and memory-plan metadata
+The internal inspector consumes the selected executable ZGIR and memory-plan metadata
 without adding rendering responsibilities to the model, graph, operation,
 tensor, or storage types. It also renders bounded mutable memory from a model
 instance when requested. Consumers access inspection through `zgc_inspect_cli`
@@ -266,8 +250,8 @@ View nodes do not execute kernels. Their result layouts are resolved during
 graph construction, and downstream compute kernels receive static-geometry
 views into the aliased storage.
 
-`definition.executableWith(...)` accepts a typed slice of source-enum tags and
-storage bindings to select non-default storage.
+`builder.configureSources(SourceKey, configuration)` accepts a typed slice of
+source-enum tags and storage bindings to select non-default storage.
 `zgc.memory.Source.embed(bytes)` accepts logical row-major parameter or constant bytes
 and compile-time packs them into the lowered source layout.
 `zgc.memory.Source.embedPacked(bytes)` accepts bytes already in that physical layout.
@@ -331,11 +315,11 @@ Kernels are grouped by family:
 | Materialization   | Logical copy, row-major conversion, and constant padding                                                                           |
 | Shifting          | Shape-preserving translation with wrap, edge, reflect, or constant boundaries                                                      |
 | Contraction       | Rank-2 matmul                                                                                                                      |
-| Reduction         | Sum, mean, min, and max over compile-time axis sets                                                                                |
+| Reduction         | Sum, mean, min, and max over axes fixed for the artifact                                                                            |
 | Special           | Softmax over one axis                                                                                                              |
 | Concatenation     | Materialized output with contiguous block-copy and static strided paths                                                            |
 | Remapping         | Map regions with statically segmented shift/concatenation transfers and direct final-destination stores                            |
-| Layout            | Compile-time transpose, permutation, reshape, flatten, squeeze, unsqueeze, slicing, broadcasting, and overlapping-window inference |
+| Layout | Transpose, permutation, reshape, flatten, squeeze, unsqueeze, slicing, broadcasting, and overlapping-window inference during compiler preparation |
 
 Binary arithmetic aligns shapes from the trailing axis. Equal extents are
 paired directly, singleton extents broadcast with zero strides, and absent
@@ -357,8 +341,8 @@ unsqueeze preserve arbitrary source strides. Flatten requires its selected
 axis range to be logically contiguous. General reshape requires a
 logically row-major contiguous source because it must preserve element order
 without copying. Permutation lowers to transpose aliases. Slicing uses
-compile-time positive bounds and steps to produce an offset strided alias.
-Windows append static neighborhood axes and may overlap within the same
+positive bounds and steps fixed for the artifact to produce an offset strided alias.
+Windows append neighborhood axes fixed for the artifact and may overlap within the same
 storage root.
 
 Elementwise kernels use SIMD for row-major tensors and matching dense axis
@@ -387,10 +371,8 @@ before cloning candidate state, and rejected branches still consume their search
 allowance. Contraction admission overlays the three relevant tensor descriptors
 instead of constructing a layout-modified graph.
 
-Reference construction, physical schedule application, and graph validation use
-ordinary comptime loops instead of explicitly expanding a separate loop body
-for every node. These changes preserve static compilation and final candidate
-costing.
+Reference construction, physical schedule application, and graph validation
+iterate over the completed graph at runtime.
 
 
 ### Physical program construction and frontier ownership
@@ -398,8 +380,8 @@ costing.
 Reference construction, physical lowering, and non-identity schedule application
 append invocations and tensor references through a chunked program builder. A
 small producer table records changed origins; immutable tensor metadata stays
-shared until final assembly. Completed programs retain the existing concrete
-array representation. Identity schedules reuse the existing program directly.
+shared until final assembly. Completed runtime programs retain dynamically sized indexed storage; backend
+specialization creates exact-sized arrays for the selected program. Identity schedules reuse the existing program directly.
 
 The executable frontier and its eviction pool store immutable candidate
 references. Comparisons borrow candidates/programs instead of passing full

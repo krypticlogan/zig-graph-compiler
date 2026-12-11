@@ -1,21 +1,36 @@
 //! Append physical invocations in bounded chunks and assemble a program once.
+const Memory = @import("memory.zig");
 const Graph = @import("../core/graph.zig");
 const Programs = @import("../execution/program.zig");
-const Buffer = @import("../core/chunked_buffer.zig").Buffer;
-
-pub fn Builder(comptime capacity: Graph.Capacity, comptime Operation: type) type {
+fn Buffer(comptime T: type, comptime count: ?usize) type {
     return struct {
+        len: usize = 0,
+        values: Memory.Array(T, count) = if (count != null) undefined else &.{},
+        fn append(self: *@This(), value: T) void {
+            if (count == null) Memory.appendAt(T, &self.values, self.len, value) else self.values[self.len] = value;
+            self.len += 1;
+        }
+    };
+}
+
+pub fn Builder(comptime capacity: ?Graph.Capacity, comptime Operation: type) type {
+    return struct {
+        pub fn workspace(value: @This()) @This() {
+            var result = value;
+            result.producers = Memory.array(?usize, if (capacity) |c| c.max_tensors else null, Memory.sizes().max_tensors, null);
+            return result;
+        }
         const Self = @This();
         const Program = Programs.Program(capacity, Operation);
-        nodes: Buffer(?Program.Invocation) = .{},
-        inputs: Buffer(?usize) = .{},
-        outputs: Buffer(?usize) = .{},
-        producers: [capacity.max_tensors]?usize = @splat(null),
+        nodes: Buffer(?Program.Invocation, Memory.bound(capacity, "max_nodes")) = .{},
+        inputs: Buffer(?usize, Memory.bound(capacity, "max_input_refs")) = .{},
+        outputs: Buffer(?usize, if (capacity) |c| c.max_output_refs orelse c.max_tensors else null) = .{},
+        producers: Memory.Array(?usize, if (capacity) |c| c.max_tensors else null) = if (capacity != null) @splat(null) else &.{},
 
-        pub fn append(comptime self: *Self, comptime op: Operation, comptime inputs: anytype, comptime outputs: anytype) void {
-            if (self.nodes.len >= capacity.max_nodes) @compileError("program builder exceeds node capacity");
-            if (self.inputs.len + inputs.len > capacity.max_input_refs) @compileError("program builder exceeds input reference capacity");
-            if (self.outputs.len + outputs.len > (capacity.max_output_refs orelse capacity.max_tensors)) @compileError("program builder exceeds output reference capacity");
+        pub fn append(self: *Self, op: Operation, inputs: anytype, outputs: anytype) void {
+            if (capacity != null and self.nodes.len >= Memory.size(capacity, "max_nodes")) Memory.fail("program builder exceeds node capacity");
+            if (capacity != null and self.inputs.len + inputs.len > Memory.size(capacity, "max_input_refs")) Memory.fail("program builder exceeds input reference capacity");
+            if (capacity != null and self.outputs.len + outputs.len > (if (capacity) |c| c.max_output_refs orelse c.max_tensors else null)) Memory.fail("program builder exceeds output reference capacity");
             const input_start = self.inputs.len;
             const output_start = self.outputs.len;
             for (inputs) |input| self.inputs.append(tensorId(input));
@@ -35,19 +50,19 @@ pub fn Builder(comptime capacity: Graph.Capacity, comptime Operation: type) type
 
         /// Metadata is shared throughout construction; only producer origins
         /// and materialization change when invocations are appended/reordered.
-        pub fn finish(comptime self: *const Self, comptime metadata: anytype) Program {
-            var nodes: [capacity.max_nodes]?Program.Invocation = @splat(null);
-            var inputs: [capacity.max_input_refs]?usize = @splat(null);
-            var outputs: [capacity.max_output_refs orelse capacity.max_tensors]?usize = @splat(null);
-            const built_nodes = self.nodes.toArray();
-            const built_inputs = self.inputs.toArray();
-            const built_outputs = self.outputs.toArray();
-            @memcpy(nodes[0..built_nodes.len], &built_nodes);
-            @memcpy(inputs[0..built_inputs.len], &built_inputs);
-            @memcpy(outputs[0..built_outputs.len], &built_outputs);
+        pub fn finish(self: *const Self, metadata: anytype) Program {
+            var nodes: Memory.Array(?Program.Invocation, if (capacity) |c| c.max_nodes else null) = Memory.array(?Program.Invocation, if (capacity) |c| c.max_nodes else null, self.nodes.len, null);
+            var inputs: Memory.Array(?usize, if (capacity) |c| c.max_input_refs else null) = Memory.array(?usize, if (capacity) |c| c.max_input_refs else null, self.inputs.len, null);
+            var outputs: Memory.Array(?usize, if (capacity) |c| c.max_output_refs orelse c.max_tensors else null) = Memory.array(?usize, if (capacity) |c| c.max_output_refs orelse c.max_tensors else null, self.outputs.len, null);
+            const built_nodes = self.nodes.values[0..self.nodes.len];
+            const built_inputs = self.inputs.values[0..self.inputs.len];
+            const built_outputs = self.outputs.values[0..self.outputs.len];
+            @memcpy(nodes[0..built_nodes.len], built_nodes);
+            @memcpy(inputs[0..built_inputs.len], built_inputs);
+            @memcpy(outputs[0..built_outputs.len], built_outputs);
 
-            var tensors = metadata.tensors;
-            var materialized: [capacity.max_tensors]bool = @splat(false);
+            var tensors = if (capacity == null) Memory.mutableCopy(?Program.TensorInfo, metadata.tensors[0..metadata.tensor_ct]) else metadata.tensors;
+            var materialized: Memory.Array(bool, if (capacity) |c| c.max_tensors else null) = Memory.array(bool, if (capacity) |c| c.max_tensors else null, Memory.sizes().max_tensors, false);
             for (metadata.tensors[0..metadata.tensor_ct], 0..) |tensor, id| {
                 const info = tensor.?;
                 materialized[id] = if (@hasField(@TypeOf(metadata), "materialized"))

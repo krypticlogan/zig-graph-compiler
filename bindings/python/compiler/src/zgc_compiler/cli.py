@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from .config import SUPPORTED_ZIG_VERSION
+from ._version import __version__
 from .errors import CompilerError
 from .toolchain import install_zig, resolve_zig
 
@@ -14,6 +15,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="zgc-compiler", description="Manage the Zig toolchain used by ZGC"
     )
+    parser.add_argument("--version", action="version", version=f"zgc-compiler {__version__}")
     commands = parser.add_subparsers(dest="command", required=True)
     toolchain = commands.add_parser("toolchain", help="manage the Zig toolchain")
     actions = toolchain.add_subparsers(dest="action", required=True)

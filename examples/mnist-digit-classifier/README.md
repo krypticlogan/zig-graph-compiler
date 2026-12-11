@@ -18,7 +18,7 @@ dashboard updates all ten class probabilities as the canvas changes. Press
 Enter to clear the canvas. The model parameters remain embedded read-only data.
 
 The six parameter binaries live in `model_params/`. The `model_params` module
-exposes them through `@embedFile`, and `src/digit-classifier.zig` assigns them with
+exposes them through `@embedFile`, and `src/classifier-graph.zig` assigns them with
 `zgc.memory.Source.embed`. They are read-only data in the executable, not members of
 the model's inline mutable memory. The 784-element input uses
 `zgc.memory.Source.bound` and borrows caller storage at runtime.
@@ -31,26 +31,15 @@ Consequently, the six parameters (437,544 bytes total) and the input receive no
 memory-plan regions. Lifetime-based reuse reserves 1,024 bytes for the
 network's nine intermediate/output tensors.
 
-## Executable inspection
+## Graph compilation
 
 ```sh
-zig build inspect
+zig build model -Doptimize=ReleaseFast
 ```
 
-The model-specific `zgc-inspect` executable uses the library inspection CLI and
-the `Executable` exported from `src/digit-classifier.zig`. With no argument it prints
-the exact capacity, tensor and operation listing, output-oriented graph tree,
-and memory plan. Individual representations can be selected after `--`:
-
-```sh
-zig build inspect -- summary
-zig build inspect -- graph
-zig build inspect -- tree
-zig build inspect -- memory-plan
-```
-
-See [executable inspection](../../docs/inspection.md) for the programmatic API and for
-wiring the CLI to another generated executable.
+The build constructs semantic ZGIR, optimizes the graph, and supplies executable
+ZGIR to the application. The demo and artifact build
+steps include this dependency automatically. See [compiler commands](../../docs/compiler.md#zig-builds).
 
 ## Generated executable artifact
 
@@ -95,14 +84,14 @@ lifecycle, C header, source policies, and build integration.
 
 ## Executable definitions
 
-`src/digit-classifier.zig` uses the public workflow expected of a consumer:
+`src/classifier-graph.zig` defines the graph used by the build:
 
-1. Instantiate the concrete `DefinitionBuilder` and request a typed source
+1. Instantiate `Builder` with the build allocator and request a typed source
    facade with `builder.sources(Sources)`.
 2. Define the graph once.
-3. Finish the definition and call `definition.executableWith(...)` to select bound
-   and embedded source storage.
-4. Initialize `Executable.Runtime`, bind a runtime input, run, and retrieve an
+3. Configure bound inputs and embedded parameters, then pass `builder.finish()`
+   to `addGraph`. The build supplies the resulting `model_executable` module.
+4. Import `model_executable`, initialize `Executable.Runtime`, bind an input, run, and retrieve an
    output view.
 
 The digit classifier composes its three dense stages with `zgc.ext.nn.Dense`

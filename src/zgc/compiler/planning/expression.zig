@@ -2,9 +2,9 @@ const Expression = @import("../optimization/fusion/expression.zig");
 const Elementwise = @import("../../operations/elementwise.zig");
 
 pub fn buildValue(
-    comptime graph: anytype,
-    comptime included_nodes: anytype,
-    comptime tensor_id: usize,
+    graph: anytype,
+    included_nodes: anytype,
+    tensor_id: usize,
     built: anytype,
 ) Expression.Program.ValueRef {
     if (built.values[tensor_id]) |value| return value;
@@ -36,7 +36,7 @@ pub fn buildValue(
     return value;
 }
 
-pub fn addInput(comptime tensor_id: usize, built: anytype) Expression.Program.ValueRef {
+pub fn addInput(tensor_id: usize, built: anytype) Expression.Program.ValueRef {
     for (built.inputs[0..built.input_count], 0..) |existing, index| {
         if (existing == tensor_id) return .{ .input = index };
     }

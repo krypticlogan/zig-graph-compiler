@@ -1,11 +1,18 @@
 //! Indexed max heap. Larger scores win, with lower node IDs breaking ties.
 //! Scores can be raised for waiting nodes and for nodes already in the heap.
-pub fn ReadyQueue(comptime capacity: usize, comptime Score: type) type {
+const Memory = @import("memory.zig");
+pub fn ReadyQueue(comptime capacity: ?usize, comptime Score: type) type {
     return struct {
+        pub fn workspace(value: @This()) @This() {
+            var result = value;
+            result.nodes = Memory.array(usize, capacity, Memory.sizes().max_nodes, undefined);
+            result.positions = Memory.array(?usize, capacity, Memory.sizes().max_nodes, null);
+            return result;
+        }
         const Self = @This();
-        nodes: [capacity]usize = undefined,
-        positions: [capacity]?usize = @splat(null),
-        scores: [capacity]Score,
+        nodes: Memory.Array(usize, capacity) = if ((capacity) != null) @splat(undefined) else &.{},
+        positions: Memory.Array(?usize, capacity) = if ((capacity) != null) @splat(null) else &.{},
+        scores: Memory.Array(Score, capacity),
         count: usize = 0,
 
         fn better(queue: *const Self, lhs: usize, rhs: usize) bool {

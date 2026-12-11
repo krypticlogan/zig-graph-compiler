@@ -1,8 +1,8 @@
 # Development state
 
-ZGC is functional but pre-release. The compile-time definition-to-model path,
+ZGC is functional but pre-release. Graph compilation,
 runtime execution, tests, examples, and executable timing are working
-on Zig 0.17.0. The API should still be expected to change.
+on Zig 0.17.1. The API should still be expected to change.
 
 ## Implementation roadmap
 
@@ -21,10 +21,14 @@ on Zig 0.17.0. The API should still be expected to change.
 
 ### Definition and compilation
 
-- A concrete, typed `DefinitionBuilder` is the public model-builder.
-- Graphs are defined once and compiled with `definition.executable()`.
-- Internal counting derives exact capacities within configurable definition
-  bounds.
+- `Builder` constructs semantic ZGIR using caller-owned arena storage at runtime.
+- Zig build scripts pass completed semantic documents to `addGraph`; applications
+  import the generated executable module.
+- Graphs are defined once and compiled with `zgc compile`.
+- `extract`, `optimize`, and `emit` expose semantic ZGIR, executable ZGIR, and artifact generation separately.
+- Search accepts time budgets and deterministic candidate-count limits.
+- Compiler workspaces derive their sizes from complete semantic graphs and
+  executable programs. Graph collections grow as records are constructed.
 - Raw graph construction preserves definition tensor IDs, source indices,
   operation order, outputs, shapes, and dtypes.
 - Semantic optimization compacts and renumbers the live graph while retaining
@@ -49,21 +53,20 @@ on Zig 0.17.0. The API should still be expected to change.
 - Segmented maps can compose a compatible pointwise producer into their source
   access, removing the producer store, owned intermediate, and alias-only view
   invocations.
-- Generated executable types retain raw and compact semantic graphs, rewrite
-  provenance, the active executable, a legal reference candidate, the
-  candidate frontier, and deterministic selection metadata for inspection.
-  Use counts, output markers, consumer edges, and deterministic topological
-  ranks are available from semantic analysis.
+- Executable ZGIR records the selected program, source and output metadata,
+  layouts, bindings, and storage decisions. Semantic analysis supplies use
+  counts, output markers, consumer edges, and topological ranks.
 - Lifetime analysis consolidates alias uses onto storage roots and provides
   half-open intervals to memory planning.
-- Invalid ranks, shapes, axes, dtypes, input counts, and broadcasting are
-  rejected at compile time where the relevant metadata is static.
+- Invalid ranks, shapes, axes, dtypes, input counts, and broadcasting are checked
+  during frontend construction and compiler validation.
 
 ### Tensors and layouts
 
 - Static-geometry mutable/read-only views for generated models and
   runtime-geometry views for explicit low-level use.
-- Rank-zero through bounded-rank shapes.
+- Rank-zero and higher-rank shapes, with compiler workspace sizes inferred from
+  complete graphs.
 - Contiguous layouts, offsets, arbitrary strides, negative strides, transpose
   aliases, axis slices, and broadcast views.
 - `f32`, `f16`, `i8`, `i32`, `u8`, and `bool` dtypes. Numeric dtypes provide scalar/vector
@@ -83,10 +86,10 @@ on Zig 0.17.0. The API should still be expected to change.
 | Boolean/selection     | Strict logical operations and broadcast `where` selection                                                                                                                  |
 | Copy/contiguous       | Fresh storage with lowering-selected or logical row-major layout                                                                                                           |
 | Pad/shift/windows     | Materialized constant padding, shifts with wrap/edge/reflect/constant boundaries, and zero-copy overlapping trailing-axis windows                                          |
-| Matmul                | Rank-2 tensors with contiguous and strided inputs/outputs; packed right-hand parameters and compile-time-selected native-width SIMD traversal                              |
+| Matmul                | Rank-2 tensors with contiguous and strided inputs/outputs; packed right-hand parameters and compiler-selected SIMD traversal                              |
 | Sum/mean/min/max      | Compile-time single- or multi-axis reduction, optional retained dimensions, SIMD contiguous-axis traversal with scalar tails, and strided fallback; mean is floating-point |
 | Softmax               | Stable single-axis floating-point implementation, including strided axes                                                                                                   |
-| Concat                | Matching-rank and matching-dtype inputs materialized along one compile-time axis; compatible trees may lower to one remap                                                  |
+| Concat                | Matching-rank and matching-dtype inputs materialized along one fixed axis; compatible trees may lower to one remap                                                  |
 | Structural views      | Transpose, permutation, reshape, flatten, squeeze, unsqueeze, slicing, and explicit broadcasting aliases with no runtime kernels                                           |
 
 ### Domain abstractions
@@ -102,13 +105,13 @@ on Zig 0.17.0. The API should still be expected to change.
 
 - One inline, aligned memory allocation per model instance with lifetime-based
   intermediate-region reuse.
-- Compile-time memory plan shared by runtime instances.
+- A fixed memory plan, selected by the compiler and shared by runtime instances.
 - Typed logical source/input packing, borrowed runtime inputs, logical or
   prepacked embedded read-only parameters/constants, all-or-none borrowed
   runtime outputs, sequential graph
   execution, and typed output views.
 - Views alias their root tensor's storage without adding another allocation.
-- Writer-based capacity, graph, tree, memory-plan, and bounded model-memory
+- Writer-based size, executable, tree, memory-plan, and bounded model-memory
   inspection through the inspection CLI and inspectable executable artifacts.
 
 ### Tooling
@@ -122,8 +125,9 @@ on Zig 0.17.0. The API should still be expected to change.
 
 ## Important limitations
 
-- Shapes and extents are currently compile-time fixed; bounded runtime extents
-  are a design goal, not an implemented feature.
+- Shapes and extents are fixed per artifact; variable extents during generated
+  model execution are not implemented. Frontend construction itself accepts
+  runtime dimensions.
 - Runtime-bound inputs currently report a missing binding when their view is
   first resolved during execution rather than through a separate run preflight.
 - Layout selection is limited to packed matmul right-hand parameters, the
@@ -138,15 +142,15 @@ on Zig 0.17.0. The API should still be expected to change.
   targets shifts and concatenation trees. Pointwise source composition requires
   a canonical contiguous producer domain. Its segmented kernel vectorizes
   compatible contiguous inner runs; general strided expression segments use
-  the scalar fallback. Candidate selection is deterministic and supplies the
-  active executable.
+  the scalar fallback. Candidate-count budgets provide deterministic selection;
+  wall-clock budgets can select different valid programs between runs.
 - Softmax and reductions traverse propagated layouts correctly, but do not yet
   have a dedicated batch-oriented lowering and kernel strategy for every axis.
 - Matmul is a direct specialized kernel, not a tuned BLAS replacement.
 - No training, automatic differentiation, dynamic control flow, or device/GPU
   backend exists.
 - External parameter packs and memory-mapped parameter bindings are not yet
-  implemented; parameters can currently be owned or compile-time embedded.
+  implemented; parameters can currently be owned or embedded in the artifact.
 - Public naming and module boundaries remain subject to change before a stable
   release.
 
@@ -154,7 +158,7 @@ on Zig 0.17.0. The API should still be expected to change.
 
 The test suite exercises:
 
-- typed definition construction and exact capacity counting;
+- runtime frontend construction, source binding, and graph size inference;
 - source indexing, graph materialization, and multiple ranks/outputs;
 - shape, dtype, axis, rank, and broadcasting validation;
 - aligned memory planning and source loading;

@@ -1,5 +1,4 @@
-const DefinitionBuilder = @import("../zgc/frontend/definition.zig").DefinitionBuilder;
-const Value = @import("../zgc/frontend/definition.zig").Value;
+const Memory = @import("../zgc/compiler/memory.zig");
 pub const Activation = enum {
     none,
     relu,
@@ -7,13 +6,13 @@ pub const Activation = enum {
 
     pub fn apply(
         comptime activation: Activation,
-        builder: *DefinitionBuilder,
-        comptime value: Value,
-    ) Value {
+        builder: anytype,
+        value: anytype,
+    ) @TypeOf(value) {
         return switch (activation) {
             .none => value,
             .relu => builder.relu(value),
-            .softmax => builder.softmax(value, value.shape.rank - 1),
+            .softmax => builder.softmax(value, @intCast(value.shape.rank - 1)),
         };
     }
 };
@@ -26,7 +25,7 @@ pub const WeightLayout = enum {
 };
 
 /// Configuration for a fully connected graph layer. Applying the layer adds
-/// its parameter sources and computation to a `DefinitionBuilder`.
+/// its parameter sources and computation to a `Builder`.
 pub fn Dense(comptime SourceKey: type) type {
     return struct {
         const Self = @This();
@@ -39,17 +38,17 @@ pub fn Dense(comptime SourceKey: type) type {
 
         pub fn apply(
             comptime layer: Self,
-            builder: *DefinitionBuilder,
-            comptime input: Value,
-        ) Value {
+            builder: anytype,
+            input: anytype,
+        ) @TypeOf(input) {
             if (input.shape.rank != 2) {
-                @compileError("zgc.ext.nn.Dense requires a rank-2 [batch, features] input");
+                Memory.fail("zgc.ext.nn.Dense requires a rank-2 [batch, features] input");
             }
             if (layer.output_size == 0) {
-                @compileError("zgc.ext.nn.Dense output_size must be greater than zero");
+                Memory.fail("zgc.ext.nn.Dense output_size must be greater than zero");
             }
             if (input.dtype != .f32) {
-                @compileError("zgc.ext.nn.Dense currently supports only f32 tensors");
+                Memory.fail("zgc.ext.nn.Dense currently supports only f32 tensors");
             }
 
             const input_size = input.shape.at(1);
@@ -90,9 +89,9 @@ pub fn Sequential(comptime layers: anytype) type {
         pub const layer_count = layers.len;
 
         pub fn apply(
-            builder: *DefinitionBuilder,
-            comptime input: Value,
-        ) Value {
+            builder: anytype,
+            input: anytype,
+        ) @TypeOf(input) {
             var value = input;
             inline for (layers) |layer| {
                 value = layer.apply(builder, value);

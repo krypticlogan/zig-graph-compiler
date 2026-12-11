@@ -1,4 +1,5 @@
 const std = @import("std");
+const zgc = @import("zgc");
 
 pub fn build(b: *std.Build) !void {
     const target = b.standardTargetOptions(.{});
@@ -14,6 +15,16 @@ pub fn build(b: *std.Build) !void {
         .target = target,
         .optimize = optimize,
     });
+    var definition = zgc.Builder.init(b.allocator);
+    @import("src/classifier-graph.zig").Graph(zgc.frontend, @import("model_params/params.zig")).define(&definition);
+    const graph = zgc.addGraph(b, zgc_dep, .{
+        .name = "digit-classifier",
+        .semantic = definition.finish(),
+        .target = target,
+        .optimize = optimize,
+    });
+    const model_step = b.step("model", "Compile the digit classifier graph");
+    model_step.dependOn(&graph.optimize_step.step);
     const classifier_model_mod = b.createModule(.{
         .root_source_file = b.path("src/digit-classifier.zig"),
         .target = target,
@@ -21,8 +32,20 @@ pub fn build(b: *std.Build) !void {
         .imports = &.{
             .{ .name = "zgc", .module = zgc_mod },
             .{ .name = "model_params", .module = model_params_mod },
+            .{ .name = "model_executable", .module = graph.module },
         },
     });
+    const inspect_mod = zgc_dep.module("zgc_inspect_cli");
+    inspect_mod.addImport("executable", classifier_model_mod);
+    const inspector = b.addExecutable(.{
+        .name = "zgc-inspect",
+        .root_module = inspect_mod,
+    });
+    const inspect_step = b.step("inspect", "Inspect the digit classifier executable");
+    const run_inspector = b.addRunArtifact(inspector);
+    run_inspector.addPassthruArgs();
+    inspect_step.dependOn(&run_inspector.step);
+
     const raylib_dep = b.dependency("raylib_zig", .{
         .target = target,
         .optimize = optimize,
@@ -31,19 +54,6 @@ pub fn build(b: *std.Build) !void {
         return error.LazyDependencyNeeded;
     const raylib_mod = raylib_dep.module("raylib");
     const raylib_artifact = raylib_dep.artifact("raylib");
-
-    const inspect_cli_mod = zgc_dep.module("zgc_inspect_cli");
-    inspect_cli_mod.addImport("executable", classifier_model_mod);
-    const model_inspector = b.addExecutable(.{
-        .name = "zgc-inspect",
-        .root_module = inspect_cli_mod,
-    });
-    b.installArtifact(model_inspector);
-
-    const inspect_step = b.step("inspect", "Inspect the digit-classifier model");
-    const inspect_cmd = b.addRunArtifact(model_inspector);
-    inspect_step.dependOn(&inspect_cmd.step);
-    inspect_cmd.addPassthruArgs();
 
     const demo_exe = b.addExecutable(.{
         .name = "demo",
@@ -54,6 +64,7 @@ pub fn build(b: *std.Build) !void {
             .imports = &.{
                 .{ .name = "zgc", .module = zgc_mod },
                 .{ .name = "model_params", .module = model_params_mod },
+                .{ .name = "model_executable", .module = graph.module },
                 .{ .name = "raylib", .module = raylib_mod },
             },
             .link_libc = true,

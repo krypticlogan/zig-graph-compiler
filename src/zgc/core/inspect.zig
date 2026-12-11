@@ -24,12 +24,12 @@ pub fn writeExecutable(
     if (sections.raw_graph) {
         if (sections.capacity) try writer.writeByte('\n');
         try writer.writeAll("== Raw graph ==\n");
-        try writeGraph(writer, Executable.raw_graph);
+        if (@hasDecl(Executable, "raw_graph")) try writeGraph(writer, Executable.raw_graph) else try writer.writeAll("not retained in executable ZGIR\n");
     }
     if (sections.semantic_graph) {
         if (sections.capacity or sections.raw_graph) try writer.writeByte('\n');
         try writer.writeAll("== Optimized semantic graph ==\n");
-        try writeGraph(writer, Executable.semantic_graph);
+        if (@hasDecl(Executable, "semantic_graph")) try writeGraph(writer, Executable.semantic_graph) else try writer.writeAll("not retained in executable ZGIR\n");
     }
     if (sections.executable) {
         if (sections.capacity or sections.raw_graph or sections.semantic_graph) try writer.writeByte('\n');
@@ -391,7 +391,6 @@ fn inspectableExecutableCount(comptime ExecutableModule: type) usize {
 fn isInspectableExecutable(comptime Candidate: anytype) bool {
     if (@TypeOf(Candidate) != type) return false;
     return @hasDecl(Candidate, "internal_capacity") and
-        @hasDecl(Candidate, "raw_graph") and
         @hasDecl(Candidate, "program") and
         @hasDecl(Candidate, "memory_plan") and
         @hasDecl(Candidate, "source_plan");

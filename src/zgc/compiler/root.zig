@@ -1,146 +1,129 @@
+//! Runtime compiler: semantic ZGIR to one selected executable ZGIR program.
+const Memory = @import("memory.zig");
+const std = @import("std");
 const Construction = @import("construction.zig");
+const SemanticOptimization = @import("semantic_optimization.zig");
 const Analysis = @import("analysis/root.zig");
 const Search = @import("search.zig");
-const SemanticOptimization = @import("semantic_optimization.zig");
-const validation = @import("validation.zig");
-const Executable = @import("../core/executable.zig").Executable;
+const Validation = @import("validation.zig");
+const IR = @import("../ir/executable.zig");
 const Source = @import("../storage/source.zig");
 const Output = @import("../storage/output.zig");
-const std = @import("std");
-const Diagnostics = @import("diagnostics.zig");
-const Finalization = @import("finalization.zig");
-/// Compile a completed definition into an executable.
-pub fn executable(
-    comptime Definition: type,
-    comptime definition: Definition,
-    comptime source_configuration: anytype,
-    comptime output_binding: Output.Binding,
-    comptime selection: Search.SelectionOptions,
-    comptime diagnostics: Diagnostics.Options,
-    comptime search_options: Search.Options,
-) type {
-    const compile_work = 40_000 + definition.node_count *
-        (definition.tensor_count + definition.input_ref_count + Definition.max_rank + 16) *
-        4096 * Search.max_candidates;
-    @setEvalBranchQuota(@min(compile_work, std.math.maxInt(u32)));
-    const Trace = Diagnostics.Trace(diagnostics);
-    Trace.end(.definition, .{ .nodes = definition.node_count, .tensors = definition.tensor_count, .input_refs = definition.input_ref_count, .outputs = definition.output_count, .rank = Definition.max_rank });
-    Trace.begin(.counting);
-    const raw_capacity = Construction.count(Definition, definition);
-    Trace.end(.counting, raw_capacity);
-    Trace.begin(.construction);
-    const raw_graph = Construction.GraphConstruction(Definition, raw_capacity).build(definition);
-    Trace.end(.construction, .{ .nodes = raw_graph.node_ct, .tensors = raw_graph.tensor_ct, .graph_bytes = @sizeOf(@TypeOf(raw_graph)) });
-    Trace.begin(.raw_validation);
-    const RawValidated = validation.Validation(raw_capacity).validate(raw_graph);
-    Trace.end(.raw_validation, .{ .nodes = RawValidated.graph.node_ct });
-    Trace.begin(.semantic_optimization);
-    const optimization_result = SemanticOptimization.SemanticOptimization(raw_capacity).optimize(RawValidated.graph, diagnostics);
-    Trace.begin(.semantic_finalization);
-    const semantic_graph = Finalization.semantic(optimization_result.graph);
-    const capacity = Finalization.count(semantic_graph);
-    const provenance = .{
-        .raw_to_optimized_node = optimization_result.provenance.raw_to_optimized_node,
-        .raw_to_optimized_tensor = optimization_result.provenance.raw_to_optimized_tensor,
-        .optimized_to_raw_node = optimization_result.provenance.optimized_to_raw_node[0..semantic_graph.node_ct].*,
-        .optimized_to_raw_tensor = optimization_result.provenance.optimized_to_raw_tensor[0..semantic_graph.tensor_ct].*,
-    };
-    const semantic_optimization = .{ .graph = semantic_graph, .provenance = provenance };
-    Trace.end(.semantic_finalization, capacity);
-    Trace.end(.semantic_optimization, .{ .nodes = semantic_graph.node_ct, .tensors = semantic_graph.tensor_ct, .capacity = capacity, .graph_bytes = @sizeOf(@TypeOf(semantic_graph)) });
-    Trace.begin(.semantic_validation);
-    const SemanticValidated = validation.Validation(capacity).validate(semantic_optimization.graph);
-    Trace.end(.semantic_validation, .{ .nodes = SemanticValidated.graph.node_ct });
-    Trace.begin(.semantic_analysis);
-    const semantic_analysis = Analysis.SemanticAnalysis(capacity).analyze(SemanticValidated);
-    Trace.end(.semantic_analysis, .{ .edges = semantic_analysis.dependencies.edge_count, .facts_bytes = @sizeOf(@TypeOf(semantic_analysis)) });
-    Trace.begin(.fusion_analysis);
-    const fusion_candidates = Analysis.FusionAnalysis(capacity).analyze(
-        SemanticValidated.graph,
-        semantic_analysis,
-    );
-    Trace.end(.fusion_analysis, .{ .candidates = fusion_candidates.count });
-    Trace.begin(.layout_analysis);
-    const layout_candidates = Analysis.LayoutAnalysis(capacity).analyze(
-        SemanticValidated.graph,
-        semantic_analysis,
-    );
-    Trace.end(.layout_analysis, .{ .candidates = layout_candidates.count });
-    Trace.begin(.remap_analysis);
-    const remap_candidates = Analysis.RemapAnalysis(capacity).analyze(
-        SemanticValidated.graph,
-        semantic_analysis,
-    );
-    Trace.end(.remap_analysis, .{ .candidates = remap_candidates.count });
-    Trace.begin(.contraction_analysis);
-    const contraction_candidates = Analysis.ContractionAnalysis(capacity).analyze(SemanticValidated.graph);
+pub const Interrupt = Search.Interrupt;
+pub const SearchOptions = Search.Options;
 
-    Trace.end(.contraction_analysis, .{ .candidates = contraction_candidates.count });
+pub const Options = struct {
+    search: Search.Options = .{},
+    selection: Search.SelectionOptions = .{},
+    outputs: Output.Binding = .owned,
+};
 
-    Trace.begin(.source_planning);
-    // Source ownership and embedded byte counts depend on logical source
-    // metadata, which is unchanged by executable layout or scheduling choices.
-    const SourcePlan = Source.Plan(Definition.Source, capacity, SemanticValidated.graph, source_configuration);
-    Trace.end(.source_planning, .{ .sources = capacity.max_sources, .plan_type_bytes = @sizeOf(SourcePlan) });
+pub const Result = struct {
+    program: IR.Program,
+    semantic_nodes: usize,
+    candidates_evaluated: usize,
+    composition_attempts: usize,
+    selected_cost: Search.PlanCost,
+    termination: enum { exhausted, executable_limit, composition_limit, interrupted },
 
-    Trace.begin(.executable_search);
-    const executable_search = Search.ExecutableSearch(capacity).search(
-        SourcePlan,
-        SemanticValidated,
-        semantic_analysis,
-        fusion_candidates,
-        layout_candidates,
-        remap_candidates,
-        contraction_candidates,
-        output_binding,
-        diagnostics,
-        search_options,
-    );
-    Trace.end(.executable_search, .{ .representations = executable_search.representation_candidate_count, .generated = executable_search.generated_count, .retained = executable_search.frontier.count });
-    Trace.begin(.selection);
-    const selected_candidate = executable_search.selected(selection);
-    Trace.end(.selection, .{ .origin = selected_candidate.origin, .schedule = selected_candidate.schedule, .nodes = selected_candidate.executable.node_ct, .cost = selected_candidate.cost });
-    Trace.begin(.selected_compaction);
-    const program = Finalization.executable(selected_candidate.executable);
-    const executable_capacity = Finalization.count(program);
-    const FinalValidated = validation.FinalValidation(executable_capacity).assumeValidated(program);
-    const graph = FinalValidated.graph;
-    if (selected_candidate.lifetimes.len != graph.tensor_ct or
-        selected_candidate.storage.tensor_regions.len != graph.tensor_ct or
-        selected_candidate.outputs.root_output_indices.len != graph.tensor_ct)
-    {
-        @compileError("selected executable plans do not match the compact program");
+    pub fn deinit(result: *@This(), allocator: std.mem.Allocator) void {
+        freeProgram(allocator, result.program);
+        result.* = undefined;
     }
+};
 
-    Trace.end(.selected_compaction, .{ .nodes = graph.node_ct });
-    Trace.begin(.selected_lifetimes);
-    const lifetime_analysis: Search.LifetimeSet(graph.tensor_ct) = .{
-        .tensor_lifetimes = selected_candidate.lifetimes[0..graph.tensor_ct].*,
-    };
-    Trace.end(.selected_lifetimes, .{ .tensors = lifetime_analysis.tensor_lifetimes.len });
-    Trace.begin(.selected_output_plan);
-    const OutputPlan = Output.fromSnapshot(selected_candidate.outputs);
-    Trace.end(.selected_output_plan, .{ .outputs = graph.output_ct, .plan_type_bytes = @sizeOf(OutputPlan) });
-    const MemoryPlan = @import("../storage/storage.zig").fromSnapshot(selected_candidate.storage);
-    Trace.begin(.executable_generation);
-    const Compiled = Executable(
-        Definition.Source,
-        executable_capacity,
-        raw_graph,
-        semantic_optimization,
-        SemanticValidated,
-        semantic_analysis,
-        executable_search,
-        selection,
-        FinalValidated,
-        lifetime_analysis,
-        SourcePlan,
-        OutputPlan,
-        MemoryPlan,
-        &definition.source_names,
-    );
-    if (diagnostics.log or diagnostics.stop_after != null) {
-        Trace.end(.executable_generation, .{ .memory_bytes = Compiled.memory_plan.byte_count, .runtime_bytes = @sizeOf(Compiled.Runtime) });
+fn freeProgram(allocator: std.mem.Allocator, program: IR.Program) void {
+    inline for (@typeInfo(IR.Program).@"struct".field_names) |name| {
+        Memory.destroy(allocator, @field(program, name));
     }
-    return Compiled;
+}
+
+pub fn run(allocator: std.mem.Allocator, document: @import("../ir/semantic.zig").Document, options: Options) !Result {
+    try document.validate();
+    if (options.search.max_executables == 0) return error.InvalidSearchLimit;
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const scope = Memory.Scope.enter(scratch.allocator());
+    defer scope.leave();
+    Memory.setSizes(document.graph.sizes());
+    const graph = Construction.fromSemantic(document);
+    const SourcePlan = Source.Bindings{ .source_bindings = document.source_bindings };
+    Validation.Validation(null).check(graph);
+    const optimized = SemanticOptimization.SemanticOptimization(null).optimize(graph, .{});
+    Memory.setSizes(optimized.graph.sizes());
+    Validation.Validation(null).check(optimized.graph);
+    const facts = Analysis.SemanticAnalysis(null).analyze(.{ .graph = optimized.graph });
+    const fusions = Analysis.FusionAnalysis(null).analyze(optimized.graph, facts);
+    const layouts = Analysis.LayoutAnalysis(null).analyze(optimized.graph, facts);
+    const remaps = Analysis.RemapAnalysis(null).analyze(optimized.graph, facts);
+    const contractions = Analysis.ContractionAnalysis(null).analyze(optimized.graph);
+    const searched = Search.ExecutableSearch(null).search(SourcePlan, .{ .graph = optimized.graph }, facts, fusions, layouts, remaps, contractions, options.outputs, .{}, options.search);
+    if (options.selection.frontier_index) |index| {
+        if (index >= searched.frontier.count) return error.InvalidFrontierIndex;
+    }
+    const selected = searched.selected(options.selection);
+    const output_scope = Memory.Scope.enter(allocator);
+    defer output_scope.leave();
+    const program = exportSelected(selected, document.source_bindings, document.source_names);
+    errdefer freeProgram(allocator, program);
+    try program.validate();
+    return .{ .program = program, .semantic_nodes = optimized.graph.node_ct, .candidates_evaluated = searched.generated_count, .composition_attempts = searched.composition_attempts, .selected_cost = selected.cost, .termination = if (searched.interrupted) .interrupted else if (searched.executable_limit_reached) .executable_limit else if (searched.composition_limit_reached) .composition_limit else .exhausted };
+}
+
+fn exportSelected(candidate: anytype, source_bindings: []const Source.Binding, names: []const [:0]const u8) IR.Program {
+    const program = &candidate.executable;
+    const tensors = Memory.alloc(IR.TensorInfo, program.tensor_ct);
+    for (tensors, 0..) |*tensor, id| {
+        const info = program.tensors[id].?;
+        tensor.* = .{
+            .dtype = info.dtype,
+            .shape = Memory.copy(usize, info.shape.slice()),
+            .strides = Memory.copy(isize, info.layout.strides[0..info.shape.rank]),
+            .offset = info.layout.offset,
+            .storage_tensor = info.storage_tensor,
+            .origin = info.origin,
+        };
+    }
+    const invocations = Memory.alloc(IR.Invocation, program.node_ct);
+    for (invocations, 0..) |*invocation, id| {
+        const node = program.nodes[id].?;
+        invocation.* = .{
+            .op = Memory.clone(node.op),
+            .input_start = node.input_start,
+            .input_count = node.input_count,
+            .output_start = node.output_start,
+            .output_count = node.output_count,
+        };
+    }
+    var source_count = program.sources.len;
+    while (source_count != 0 and program.sources[source_count - 1] == null) source_count -= 1;
+    const owned_names = Memory.alloc([:0]const u8, names.len);
+    for (names, owned_names) |name, *owned| owned.* = Memory.allocator().dupeSentinel(u8, name, 0) catch @panic("compiler allocation failed");
+    return .{
+        .invocations = invocations,
+        .tensors = tensors,
+        .input_refs = references(program.input_refs[0..program.input_ref_ct]),
+        .output_refs = references(program.output_refs[0..program.output_ref_ct]),
+        .outputs = references(program.outputs[0..program.output_ct]),
+        .sources = Memory.copy(?@import("../core/tensor.zig").Source, program.sources[0..source_count]),
+        .materialized = Memory.copy(bool, program.materialized[0..program.tensor_ct]),
+        .source_names = owned_names,
+        .source_bindings = Memory.clone(source_bindings[0..source_count]),
+        .lifetimes = Memory.copy(IR.Lifetime, candidate.lifetimes),
+        .storage = .{
+            .tensor_regions = Memory.copy(?@import("../storage/storage.zig").StorageRegion, candidate.storage.tensor_regions),
+            .byte_count = candidate.storage.byte_count,
+            .alignment = candidate.storage.alignment,
+        },
+        .output = .{
+            .binding = candidate.outputs.binding,
+            .root_output_indices = Memory.copy(?usize, candidate.outputs.root_output_indices),
+        },
+    };
+}
+
+fn references(values: []const ?usize) []const usize {
+    const result = Memory.alloc(usize, values.len);
+    for (result, values) |*destination, source| destination.* = source.?;
+    return result;
 }

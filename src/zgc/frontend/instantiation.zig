@@ -1,4 +1,4 @@
-//! Allocation-free compile-time replay of `.zgir` definitions.
+//! Static text replay used only by the private compiler parity tests.
 const std = @import("std");
 const ir = @import("serialized.zig");
 const def = @import("definition.zig");
@@ -19,6 +19,19 @@ pub fn executableFromZgir(comptime text: []const u8) type {
 }
 
 pub fn executableFromZgirWithOptions(comptime text: []const u8, comptime options: ZgirExecutableOptions) type {
+    const semantic = semanticFromZgir(text);
+    return semantic.definition.executableWith(.{
+        .sources = &semantic.source_configuration,
+        .outputs = options.outputs,
+        .target = options.target,
+        .frontier_index = options.frontier_index,
+        .diagnostics = options.diagnostics,
+        .search = options.search,
+    });
+}
+
+/// Replay frontend semantics without invoking compiler analysis or search.
+pub fn semanticFromZgir(comptime text: []const u8) type {
     @setEvalBranchQuota(10_000_000);
     validateHeader(text);
     const names = sourceNames(text);
@@ -53,16 +66,9 @@ pub fn executableFromZgirWithOptions(comptime text: []const u8, comptime options
         } else replay(&builder, call, &values);
         node_index += 1;
     }
-    const definition = builder.finish();
-    const Definition = @TypeOf(definition);
+    const completed = builder.finish();
+    const Definition = @TypeOf(completed);
     const bound_count = boundCount(text);
-    if (bound_count == 0) return definition.executableWith(.{
-        .outputs = options.outputs,
-        .target = options.target,
-        .frontier_index = options.frontier_index,
-        .diagnostics = options.diagnostics,
-        .search = options.search,
-    });
     var overrides: [bound_count]Definition.SourceOverride = undefined;
     lines = std.mem.splitScalar(u8, text, '\n');
     _ = lines.next();
@@ -81,14 +87,11 @@ pub fn executableFromZgirWithOptions(comptime text: []const u8, comptime options
         }
         source_index += 1;
     }
-    return definition.executableWith(.{
-        .sources = &overrides,
-        .outputs = options.outputs,
-        .target = options.target,
-        .frontier_index = options.frontier_index,
-        .diagnostics = options.diagnostics,
-        .search = options.search,
-    });
+    const configuration = overrides;
+    return struct {
+        pub const definition = completed;
+        pub const source_configuration = configuration;
+    };
 }
 
 fn replay(comptime b: *def.DefinitionBuilder, comptime c: Call, comptime v: []const def.Value) def.Value {
@@ -199,9 +202,10 @@ fn sliceLoop(comptime b: *def.DefinitionBuilder, comptime c: Call, comptime v: [
             },
         };
     }
+    const iterations = result;
     return b.sliceLoop(c.value(0, v), .{
         .axis = int(i8, c.attr("axis")),
-        .iterations = &result,
+        .iterations = &iterations,
     });
 }
 fn reduction(comptime b: *def.DefinitionBuilder, comptime c: Call, comptime v: []const def.Value) def.Value {

@@ -2,17 +2,36 @@
 
 `.zgir` is ZGC's versioned, language-neutral representation of a semantic
 graph. A frontend can produce it without generating Zig source. The ZGC
-compiler parses the graph at compile time, replays it through
-`DefinitionBuilder`, validates it, and emits a specialized model library.
+compiler loads and validates the graph, selects an executable program, and
+emits the requested artifact.
 The resulting library does not parse `.zgir` at runtime.
 
-## Format
+Semantic ZGIR is a logical document containing operations, tensor shapes and
+dtypes, input references, outputs, source identities, and bindings. It contains
+no physical strides or storage aliases.
+
+The compiler accepts two encodings of this document:
+
+- Text beginning with `zgir 1`, as described below and emitted by Python.
+- A versioned JSON document, written by `addGraph` and Zig extraction. Its
+  `version`, `graph`, `source_names`, and `source_bindings` fields encode the same
+  semantics. `zgc.semantic_zgir.parse` accepts either encoding.
+
+Executable ZGIR is a separate, selected-program contract, saved as Zig constants
+in `*.executable.zgir.zig`. It includes kernel invocations, physical layouts,
+lifetimes, and storage offsets. Use `emit` to specialize it without repeating
+graph analysis or search.
+
+## Text format
 
 The first line is the format header, `zgir <version-number>`. Each subsequent
 assignment creates one value, numbered consecutively from `%0`. Arguments
 that refer to values must name an earlier assignment. Positional arguments
 come before named attributes. The `outputs` line lists the values exposed by
 the compiled model, in order.
+
+For syntax errors, the CLI reports the input path and one-based line number
+in the form `model.zgir:4: malformed ZGIR`.
 
 ```text
 zgir 1
@@ -61,17 +80,22 @@ are named attributes:
 %6 = shift(%5, offsets=[1], boundary=wrap)
 ```
 
-For reductions, `axes=null` selects the default reduction axes. `shift`
+For reductions, `axes=null` selects the default reduction axes. Reductions over
+`where` include all selected branch values, including any fill values. See
+[conditional reductions](operations.md#selection-and-conditional-reductions)
+for ways to reduce only positions that meet a condition.
+
+`shift`
 accepts `wrap`, `edge`, `reflect`, or `constant`; the `constant` boundary also
 requires a `fill=%id` reference. `slice_loop` uses an `iterations` list of
 `iteration(offsets=[...], boundary=...)` values; a boundary may be
 `redirect(n)` to use another iteration's result. Shape, dtype, rank, and
-operation constraints are checked during Zig specialization. See
+operation constraints are checked during frontend construction and compiler validation. See
 [operation semantics](operations.md) for those contracts.
 
 ## Compile and cache
 
-Compile a file directly with the native CLI:
+Compile a file directly with the CLI:
 
 ```sh
 zgc compile graph.zgir -o graph.dylib

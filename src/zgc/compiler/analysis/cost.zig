@@ -1,3 +1,4 @@
+const Memory = @import("../memory.zig");
 const builtin = @import("builtin");
 const Elementwise = @import("../../operations/elementwise.zig");
 pub const Expression = @import("../optimization/fusion/expression.zig").Program;
@@ -12,58 +13,61 @@ pub const ExpressionSummary = struct {
     operation_work: u128,
     used_inputs: []const bool,
 
-    pub fn usesInput(comptime self: @This(), comptime index: usize) bool {
+    pub fn usesInput(self: @This(), index: usize) bool {
         return self.used_inputs[index];
     }
 };
 
-pub fn inputUsage(comptime expression: Expression, comptime input_count: usize) [input_count]bool {
-    var used: [input_count]bool = @splat(false);
+pub fn inputUsage(expression: Expression, input_count: usize) []const bool {
+    const used = Memory.alloc(bool, input_count);
+    @memset(used, false);
     for (expression.instructions) |instruction| {
         for (instruction.args[0..instruction.operation.arity()]) |reference| {
             if (reference == .input) {
-                if (reference.input >= input_count) @compileError("expression refers to an unknown input");
+                if (reference.input >= input_count) Memory.fail("expression refers to an unknown input");
                 used[reference.input] = true;
             }
         }
     }
-    return used;
+    return Memory.copy(bool, used);
 }
 
 /// Facts independent of the segment or traversal that executes an expression.
-pub fn summarize(comptime expression: Expression, comptime input_count: usize) ExpressionSummary {
+pub fn summarize(expression: Expression, input_count: usize) ExpressionSummary {
     const result = analyze(expression, input_count, true);
-    const frozen = result.used_inputs;
+    const frozen = Memory.copy(bool, result.used_inputs);
     return .{
         .facts = result.facts,
         .operation_work = @max(result.operation_work, 1),
-        .used_inputs = &frozen,
+        .used_inputs = frozen,
     };
 }
 
 /// Count simultaneously live expression results in the unrolled kernel body.
 /// Values with no instruction consumer are treated as live through the store.
-pub fn peakLiveValues(comptime expression: Expression) usize {
+pub fn peakLiveValues(expression: Expression) usize {
     return expressionFacts(expression).peak_live_values;
 }
 
-pub fn expressionFacts(comptime expression: Expression) ExpressionFacts {
+pub fn expressionFacts(expression: Expression) ExpressionFacts {
     return analyze(expression, 0, false).facts;
 }
 
-fn AnalysisResult(comptime input_count: usize) type {
+fn AnalysisResult() type {
     return struct {
         facts: ExpressionFacts,
         operation_work: u128,
-        used_inputs: [input_count]bool,
+        used_inputs: []const bool,
     };
 }
 
-fn analyze(comptime expression: Expression, comptime input_count: usize, comptime include_inputs: bool) AnalysisResult(input_count) {
+fn analyze(expression: Expression, input_count: usize, include_inputs: bool) AnalysisResult() {
     const count = expression.instructions.len;
-    var last_use: [count]usize = undefined;
-    var has_consumer: [count]bool = @splat(false);
-    var used_inputs: [input_count]bool = @splat(false);
+    const last_use = Memory.alloc(usize, count);
+    const has_consumer = Memory.alloc(bool, count);
+    @memset(has_consumer, false);
+    const used_inputs = Memory.alloc(bool, input_count);
+    @memset(used_inputs, false);
     var operation_work: u128 = 0;
     var max_arity: usize = 0;
     for (0..count) |index| last_use[index] = index;
@@ -75,7 +79,7 @@ fn analyze(comptime expression: Expression, comptime input_count: usize, comptim
         for (instruction.args[0..arity]) |reference| {
             switch (reference) {
                 .input => |index| if (include_inputs) {
-                    if (index >= input_count) @compileError("expression refers to an unknown input");
+                    if (index >= input_count) Memory.fail("expression refers to an unknown input");
                     used_inputs[index] = true;
                 },
                 .instruction => |producer| {
@@ -90,7 +94,8 @@ fn analyze(comptime expression: Expression, comptime input_count: usize, comptim
         if (!used) last_use[index] = count;
     }
 
-    var ends: [count + 1]usize = @splat(0);
+    const ends = Memory.alloc(usize, count + 1);
+    @memset(ends, 0);
     for (last_use) |last| ends[last] += 1;
     var peak: usize = 0;
     var live: usize = 0;
@@ -106,7 +111,7 @@ fn analyze(comptime expression: Expression, comptime input_count: usize, comptim
     };
 }
 
-pub fn operationWork(comptime operation: Elementwise.Operation) u128 {
+pub fn operationWork(operation: Elementwise.Operation) u128 {
     return switch (operation) {
         .div, .reciprocal, .sqrt => 4,
         .exp, .log => 8,
@@ -116,7 +121,7 @@ pub fn operationWork(comptime operation: Elementwise.Operation) u128 {
 
 /// Conservative architectural register budget. This is a cost threshold,
 /// not a promise about the register allocator's exact assignment.
-pub fn registerBudget(comptime vector_width: usize) usize {
+pub fn registerBudget(vector_width: usize) usize {
     if (vector_width <= 1) return 24;
     return switch (builtin.target.cpu.arch) {
         .aarch64 => 32,
@@ -125,7 +130,7 @@ pub fn registerBudget(comptime vector_width: usize) usize {
     };
 }
 
-pub fn registerPressureWork(comptime iterations: u128, comptime vector_width: usize, comptime demand: usize) u128 {
+pub fn registerPressureWork(iterations: u128, vector_width: usize, demand: usize) u128 {
     const budget = registerBudget(vector_width);
     if (demand <= budget) return 0;
     const excess = demand - budget;

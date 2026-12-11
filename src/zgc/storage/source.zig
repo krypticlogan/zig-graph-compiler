@@ -31,13 +31,13 @@ pub const bound: Binding = .bound;
 
 /// Embed values in logical row-major order. If lowering selects a different
 /// physical layout, the compiler packs these bytes into that layout.
-pub fn embed(comptime bytes: []const u8) Binding {
+pub fn embed(bytes: []const u8) Binding {
     return .{ .embedded = .{ .bytes = bytes, .order = .logical } };
 }
 
 /// Embed values which are already stored in the physical order reported by
 /// the executable's source layout.
-pub fn embedPacked(comptime bytes: []const u8) Binding {
+pub fn embedPacked(bytes: []const u8) Binding {
     return .{ .embedded = .{ .bytes = bytes, .order = .physical } };
 }
 
@@ -54,7 +54,7 @@ pub fn Plan(
 
     for (configuration) |override| {
         const key: SourceKey = override.source;
-        const source_index: usize = @intCast(@intFromEnum(key));
+        const source_index: usize = @intCast(@backingInt(key));
         if (source_index >= graph.sources.len or graph.sources[source_index] == null) {
             @compileError("source configuration refers to a source that is not used by the graph: " ++ @tagName(key));
         }
@@ -65,7 +65,8 @@ pub fn Plan(
 
         const binding: Binding = override.binding;
         const source = graph.sources[source_index].?;
-        const tensor = graph.tensors[source.tensor].?;
+        const entry = graph.tensors[source.tensor];
+        const tensor = if (@typeInfo(@TypeOf(entry)) == .optional) entry.? else entry;
         const expected_bytes = tensor.shape.elementCount() * tensor.dtype.byteSize();
 
         switch (binding) {
@@ -91,7 +92,11 @@ pub fn Plan(
         bindings[source_index] = binding;
     }
 
-    const normalized = bindings;
+    return fromBindings(&bindings);
+}
+
+pub fn fromBindings(comptime bindings: []const Binding) type {
+    const normalized = bindings[0..].*;
     return struct {
         pub const source_bindings = normalized;
 
@@ -106,7 +111,7 @@ pub fn Plan(
             };
         }
 
-        pub fn isOwned(comptime tensor_info: anytype) bool {
+        pub fn isOwned(tensor_info: anytype) bool {
             return switch (bindingForTensor(tensor_info)) {
                 .owned => true,
                 .bound, .embedded, .literal => false,
@@ -114,3 +119,17 @@ pub fn Plan(
         }
     };
 }
+
+pub const Bindings = struct {
+    source_bindings: []const Binding,
+    pub fn bindingForTensor(self: @This(), info: anytype) Binding {
+        return switch (info.origin) {
+            .source => |id| self.source_bindings[id],
+            .literal => |v| .{ .literal = v },
+            .node => .owned,
+        };
+    }
+    pub fn isOwned(self: @This(), info: anytype) bool {
+        return self.bindingForTensor(info) == .owned;
+    }
+};

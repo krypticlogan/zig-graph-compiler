@@ -1,0 +1,192 @@
+Benchmark: graph/contraction/64x64x64 (fast)
+  configuration  83380 warmup iterations / 2.000 s | 30 samples x 11500 iterations
+  sample timing  250 ms target | 8.150 s total timed
+  latency (ns)   min  23142.221 | avg  23622.559 | max  25164.187
+  distribution   median 23486.487 ns | p95 24204.563 ns
+  variability    stddev 384.105 ns | CV 1.63%
+  throughput     42332.416 invocations/s | 22194377859.330 FLOP/s | 1.938 GiB/s
+  executable     planned | schedule memory_pressure | fusion unfused | layout propagated | remap direct | 1 nodes
+  selection      balanced | frontier index 1/15
+  fingerprint    exec-v1-0261a0ef80755948
+  cost estimate  165888 work units | arithmetic 98304 | access 66048 | registers 0 | transfer 1536
+  traffic est.   read 32768 B | write 16384 B | 1.938 GiB/s implied by latency
+  storage plan   peak 32768 B | persistent 32768 B | scratch 0 B | runtime state 32816 B
+  code estimate  2 units
+  calibration    23622.559 ns observed / 165888 work units = 0.142401 ns/unit
+
+Benchmark: direct/contraction/64x64x64 (fast)
+  configuration  16560 warmup iterations / 2.000 s | 30 samples x 2200 iterations
+  sample timing  250 ms target | 8.115 s total timed
+  latency (ns)   min 119460.713 | avg 122961.109 | max 143833.375
+  distribution   median 120944.193 ns | p95 138641.672 ns
+  variability    stddev 5556.855 ns | CV 4.52%
+  throughput     8132.653 invocations/s | 4263852253.314 FLOP/s | 0.372 GiB/s
+
+Comparison
+  average latency  ZGC 23622.559 ns | direct 122961.109 ns
+  direct / ZGC    5.205x (below 1.0 means direct is faster)
+  JSON record    benchmarks/results-2026-12-06.json
+Benchmark: graph/reduction/sum-mean-min-max/256x256/axis1 (fast)
+  configuration  96100 warmup iterations / 2.001 s | 30 samples x 13000 iterations
+  sample timing  250 ms target | 7.733 s total timed
+  latency (ns)   min  19431.220 | avg  19827.032 | max  20911.194
+  distribution   median 19777.053 ns | p95 20362.843 ns
+  variability    stddev 266.510 ns | CV 1.34%
+  throughput     50436.193 invocations/s | 3305386332.397 elements/s | 12.506 GiB/s
+  executable     planned | schedule memory_pressure | fusion discovered | layout canonical | remap direct | 1 nodes
+  selection      balanced | frontier index 1/16
+  fingerprint    exec-v1-71532aafa396fab8
+  cost estimate  58496 work units | arithmetic 40960 | access 9216 | registers 0 | transfer 8320
+  traffic est.   read 262144 B | write 4096 B | 12.506 GiB/s implied by latency
+  storage plan   peak 4096 B | persistent 4096 B | scratch 0 B | runtime state 4176 B
+  code estimate  5 units
+  calibration    19827.032 ns observed / 58496 work units = 0.338947 ns/unit
+
+Benchmark: direct/reduction/sum-mean-min-max/256x256/axis1 (fast)
+  configuration  14900 warmup iterations / 2.009 s | 30 samples x 2000 iterations
+  sample timing  250 ms target | 8.194 s total timed
+  latency (ns)   min 133869.599 | avg 136566.540 | max 151589.270
+  distribution   median 135290.841 ns | p95 148058.079 ns
+  variability    stddev 3917.571 ns | CV 2.87%
+  throughput     7322.438 invocations/s | 479883287.370 elements/s | 1.816 GiB/s
+
+Comparison
+  average latency  ZGC 19827.032 ns | direct 136566.540 ns
+  direct / ZGC    6.888x (below 1.0 means direct is faster)
+  JSON record    benchmarks/results-2026-12-06.json
+Benchmark: graph/fusion/mul-add-sum/256x256 (fast)
+  configuration  184550 warmup iterations / 2.001 s | 30 samples x 38000 iterations
+  sample timing  250 ms target | 12.529 s total timed
+  latency (ns)   min  10507.675 | avg  10989.960 | max  12775.119
+  distribution   median 10884.164 ns | p95 12137.799 ns
+  variability    stddev 456.401 ns | CV 4.15%
+  throughput     90992.142 invocations/s | 5963261013.255 elements/s | 44.603 GiB/s
+  executable     planned | schedule memory_pressure | fusion discovered | layout canonical | remap direct | 1 nodes
+  selection      balanced | frontier index 1/3
+  fingerprint    exec-v1-dbd3e1177793aa95
+  cost estimate  65856 work units | arithmetic 24576 | access 24832 | registers 0 | transfer 16448
+  traffic est.   read 525312 B | write 1024 B | 44.603 GiB/s implied by latency
+  storage plan   peak 1024 B | persistent 1024 B | scratch 0 B | runtime state 1088 B
+  code estimate  4 units
+  calibration    10989.960 ns observed / 65856 work units = 0.166879 ns/unit
+
+Benchmark: direct/fusion/mul-add-sum/256x256 (fast)
+  configuration  30100 warmup iterations / 2.000 s | 30 samples x 4000 iterations
+  sample timing  250 ms target | 8.009 s total timed
+  latency (ns)   min  65965.666 | avg  66739.465 | max  69833.119
+  distribution   median 66519.321 ns | p95 68563.502 ns
+  variability    stddev 747.238 ns | CV 1.12%
+  throughput     14983.638 invocations/s | 981967718.501 elements/s | 7.345 GiB/s
+
+Comparison
+  average latency  ZGC 10989.960 ns | direct 66739.465 ns
+  direct / ZGC    6.073x (below 1.0 means direct is faster)
+  JSON record    benchmarks/results-2026-12-06.json
+Benchmark: graph/dense/128-64-10/batch32 (fast)
+  configuration  65630 warmup iterations / 2.000 s | 30 samples x 8700 iterations
+  sample timing  250 ms target | 7.611 s total timed
+  latency (ns)   min  28702.821 | avg  29160.702 | max  30180.681
+  distribution   median 29089.249 ns | p95 29655.229 ns
+  variability    stddev 334.448 ns | CV 1.15%
+  throughput     34292.727 invocations/s | 1097367.255 inferences/s | 1.702 GiB/s
+  normalized     min    896.963 | avg    911.272 | max    943.146 ns/inference
+  graph          8906 parameters | batch 32
+  executable     planned | schedule memory_pressure | fusion unfused | layout mixed | remap direct | 6 nodes
+  selection      balanced | frontier index 9/16
+  fingerprint    exec-v1-02e059c9e71471ce
+  cost estimate  175162 work units | arithmetic 91112 | access 80688 | registers 0 | transfer 3362
+  traffic est.   read 79144 B | write 28416 B | 3.435 GiB/s implied by latency
+  storage plan   peak 52008 B | persistent 36904 B | scratch 15104 B | runtime state 52104 B
+  code estimate  12 units
+  calibration    29160.702 ns observed / 175162 work units = 0.166478 ns/unit
+
+Benchmark: direct/dense/128-64-10/batch32 (fast)
+  configuration  15500 warmup iterations / 2.001 s | 30 samples x 2100 iterations
+  sample timing  250 ms target | 8.390 s total timed
+  latency (ns)   min 120559.436 | avg 133179.991 | max 205600.200
+  distribution   median 127459.914 ns | p95 157675.175 ns
+  variability    stddev 16549.832 ns | CV 12.43%
+  throughput     7508.635 invocations/s | 240276.335 inferences/s | 0.373 GiB/s
+  normalized     min   3767.482 | avg   4161.875 | max   6425.006 ns/inference
+  graph          8906 parameters | batch 32
+
+Comparison
+  average latency  ZGC 29160.702 ns | direct 133179.991 ns
+  direct / ZGC    4.567x (below 1.0 means direct is faster)
+  JSON record    benchmarks/results-2026-12-06.json
+Benchmark: graph/application/lbm-d2q9/180x320/zgc (fast)
+  configuration  1208 warmup iterations / 2.000 s | 30 samples x 234 iterations
+  sample timing  250 ms target | 11.513 s total timed
+  latency (ns)   min 1600177.718 | avg 1639964.037 | max 1717774.444
+  distribution   median 1636438.536 ns | p95 1713650.256 ns
+  variability    stddev 28493.373 ns | CV 1.74%
+  throughput     609.769 invocations/s | 35122721.407 cells/s | 2.355 GiB/s
+  executable     planned | schedule memory_pressure | fusion discovered | layout canonical | remap composed | 43 nodes
+  selection      balanced | frontier index 3/16
+  fingerprint    exec-v1-525e2a612cdf98ae
+  cost estimate  7178407 work units | arithmetic 2937600 | access 3686400 | registers 0 | transfer 554407
+  traffic est.   read 10368200 B | write 7372800 B | 10.075 GiB/s implied by latency
+  storage plan   peak 7142512 B | persistent 4147312 B | scratch 2995200 B | runtime state 7142608 B
+  code estimate  77 units
+  calibration    1639964.037 ns observed / 7178407 work units = 0.228458 ns/unit
+
+Benchmark: graph/application/lbm-d2q9/180x320/direct (fast)
+  configuration  1487 warmup iterations / 2.000 s | 30 samples x 201 iterations
+  sample timing  250 ms target | 8.202 s total timed
+  latency (ns)   min 1331898.249 | avg 1360157.576 | max 1456471.736
+  distribution   median 1348323.264 ns | p95 1430747.080 ns
+  variability    stddev 31593.997 ns | CV 2.32%
+  throughput     735.209 invocations/s | 42348034.541 cells/s | 2.840 GiB/s
+
+Comparison
+  average latency  ZGC 1639964.037 ns | direct 1360157.576 ns
+  direct / ZGC    0.829x (below 1.0 means direct is faster)
+  JSON record    benchmarks/results-2026-12-06.json
+Benchmark: graph/application/conway/120x88/zgc (fast)
+  configuration  45610 warmup iterations / 2.000 s | 30 samples x 6300 iterations
+  sample timing  250 ms target | 10.037 s total timed
+  latency (ns)   min  42212.890 | avg  53106.267 | max  72303.934
+  distribution   median 51820.135 ns | p95 70725.420 ns
+  variability    stddev 7513.796 ns | CV 14.15%
+  throughput     18830.169 invocations/s | 198846586.799 cells/s | 0.370 GiB/s
+  executable     planned | schedule memory_pressure | fusion discovered | layout canonical | remap direct | 5 nodes
+  selection      balanced | frontier index 0/8
+  fingerprint    exec-v1-bfb763dcfb2984c3
+  cost estimate  679671 work units | arithmetic 416376 | access 257340 | registers 0 | transfer 5955
+  traffic est.   read 147846 B | write 42660 B | 3.341 GiB/s implied by latency
+  storage plan   peak 21540 B | persistent 10560 B | scratch 10980 B | runtime state 21576 B
+  code estimate  15 units
+  calibration    53106.267 ns observed / 679671 work units = 0.078135 ns/unit
+
+Benchmark: graph/application/conway/120x88/direct (fast)
+  configuration  60570 warmup iterations / 2.000 s | 30 samples x 7200 iterations
+  sample timing  250 ms target | 7.093 s total timed
+  latency (ns)   min  28432.176 | avg  32838.084 | max  37957.297
+  distribution   median 32632.949 ns | p95 37842.333 ns
+  variability    stddev 2935.303 ns | CV 8.94%
+  throughput     30452.447 invocations/s | 321577835.273 cells/s | 0.599 GiB/s
+
+Comparison
+  average latency  ZGC 53106.267 ns | direct 32838.084 ns
+  direct / ZGC    0.618x (below 1.0 means direct is faster)
+  JSON record    benchmarks/results-2026-12-06.json
+Build Summary: 14/14 steps succeeded
+benchmark-suite success
++- run exe zgc-benchmark-check-conway success 21s
+   +- compile exe zgc-benchmark-check-conway fast native cached 501ms MaxRSS:21M
+   |  +- options cached
+   +- run exe zgc-benchmark-check-lbm success 24s
+      +- compile exe zgc-benchmark-check-lbm fast native cached 358ms MaxRSS:21M
+      |  +- options (reused)
+      +- run exe zgc-benchmark-check-dense success 20s
+         +- compile exe zgc-benchmark-check-dense fast native cached 102ms MaxRSS:20M
+         |  +- options (reused)
+         +- run exe zgc-benchmark-check-fusion success 25s
+            +- compile exe zgc-benchmark-check-fusion fast native cached 86ms MaxRSS:20M
+            |  +- options (reused)
+            +- run exe zgc-benchmark-check-reduction success 20s
+               +- compile exe zgc-benchmark-check-reduction fast native cached 309ms MaxRSS:20M
+               |  +- options (reused)
+               +- run exe zgc-benchmark-check-contraction success 21s
+                  +- compile exe zgc-benchmark-check-contraction fast native cached 89ms MaxRSS:20M
+                     +- options (reused)

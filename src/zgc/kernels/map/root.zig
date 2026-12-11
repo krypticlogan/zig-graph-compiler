@@ -1,6 +1,6 @@
 const std = @import("std");
 const MapPlan = @import("../../execution/execution.zig").MapPlan;
-const ElementwiseProgram = @import("../../compiler/optimization/fusion/expression.zig").Program;
+const ElementwiseProgram = @import("../../ir/expression.zig").Program;
 const Tensor = @import("../../core/tensor.zig");
 const elementwise = @import("../elementwise_operation.zig");
 const segmented = @import("segmented.zig");

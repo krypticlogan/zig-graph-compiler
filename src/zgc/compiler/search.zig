@@ -1,5 +1,7 @@
+const Memory = @import("memory.zig");
 const Set = @import("node_set.zig").Set;
 const std = @import("std");
+const Structural = @import("../ir/structural.zig");
 const Diagnostics = @import("diagnostics.zig");
 const Execution = @import("../execution/execution.zig");
 const ProgramFactory = @import("../execution/program.zig").Program;
@@ -21,9 +23,23 @@ pub const Options = struct {
     /// Counts attempted local branches, including conflicts and duplicates.
     /// The baseline and one greedy compatible anchor are seeded separately.
     max_composition_attempts: usize = 1024,
+    interrupt: ?*const Interrupt = null,
 };
 
-pub fn SearchResult(comptime capacity: Graph.Capacity) type {
+pub const Interrupt = struct {
+    context: *anyopaque,
+    requested: *const fn (*anyopaque) bool,
+
+    pub fn isRequested(interrupt: Interrupt) bool {
+        return interrupt.requested(interrupt.context);
+    }
+};
+
+fn stopRequested(options: Options) bool {
+    return if (options.interrupt) |interrupt| interrupt.isRequested() else false;
+}
+
+pub fn SearchResult(comptime capacity: ?Graph.Capacity) type {
     return struct {
         reference: PlanCandidate(capacity),
         frontier: CandidateSet(capacity),
@@ -31,6 +47,7 @@ pub fn SearchResult(comptime capacity: Graph.Capacity) type {
         composition_attempts: usize,
         composition_limit_reached: bool,
         executable_limit_reached: bool,
+        interrupted: bool = false,
         representation_candidate_count: usize,
         fusion_candidate_count: usize,
         layout_candidate_count: usize,
@@ -38,13 +55,13 @@ pub fn SearchResult(comptime capacity: Graph.Capacity) type {
         contraction_candidate_count: usize,
         generated_contraction_strategies: [4]bool,
 
-        pub fn selected(comptime result: *const @This(), comptime options: SelectionOptions) *const PlanCandidate(capacity) {
+        pub fn selected(result: *const @This(), options: SelectionOptions) *const PlanCandidate(capacity) {
             return result.frontier.candidates[result.selectedIndex(options)].?;
         }
 
-        pub fn selectedIndex(comptime result: *const @This(), comptime options: SelectionOptions) usize {
+        pub fn selectedIndex(result: *const @This(), options: SelectionOptions) usize {
             if (options.frontier_index) |index| {
-                if (index >= result.frontier.count) @compileError("frontier_index is outside the retained executable frontier");
+                if (index >= result.frontier.count) Memory.fail("frontier_index is outside the retained executable frontier");
                 return index;
             }
             return result.frontier.bestIndex(options.target);
@@ -52,29 +69,15 @@ pub fn SearchResult(comptime capacity: Graph.Capacity) type {
     };
 }
 
-/// Half-open execution interval for one tensor's backing storage.
-/// A null end marks storage that must remain reserved for the runtime lifetime.
-pub const Lifetime = struct {
-    begin_node: usize,
-    end_node_exclusive: ?usize,
-
-    pub fn isPersistent(lifetime: Lifetime) bool {
-        return lifetime.end_node_exclusive == null;
-    }
-};
-
-pub fn LifetimeSet(comptime tensor_count: usize) type {
-    return struct {
-        tensor_lifetimes: [tensor_count]Lifetime,
-    };
-}
+pub const Lifetime = @import("../ir/lifetime.zig").Lifetime;
+pub const LifetimeSet = @import("../ir/lifetime.zig").Set;
 
 /// Computes storage lifetimes for a validated, sequential executable program.
 /// Aliasing tensors receive the consolidated lifetime of their storage root.
 pub fn LifetimeAnalysis() type {
     return struct {
-        pub fn analyze(comptime graph: anytype) LifetimeSet(graph.tensor_ct) {
-            var storage_lifetimes: [graph.tensor_ct]?Lifetime = @splat(null);
+        pub fn analyze(graph: anytype) LifetimeSet(Memory.bound(@TypeOf(graph).bounds, "max_tensors")) {
+            var storage_lifetimes = Memory.array(?Lifetime, Memory.bound(@TypeOf(graph).bounds, "max_tensors"), graph.tensor_ct, null);
 
             for (0..graph.tensor_ct) |tensor_id| {
                 if (comptime @hasField(@TypeOf(graph), "materialized")) {
@@ -119,7 +122,7 @@ pub fn LifetimeAnalysis() type {
                 storage_lifetimes[storage_tensor].?.end_node_exclusive = null;
             }
 
-            var result: LifetimeSet(graph.tensor_ct) = undefined;
+            var result: LifetimeSet(Memory.bound(@TypeOf(graph).bounds, "max_tensors")) = .{ .tensor_lifetimes = Memory.array(Lifetime, Memory.bound(@TypeOf(graph).bounds, "max_tensors"), graph.tensor_ct, .{ .begin_node = 0, .end_node_exclusive = 0 }) };
             for (0..graph.tensor_ct) |tensor_id| {
                 if (comptime @hasField(@TypeOf(graph), "materialized")) {
                     if (!graph.materialized[tensor_id]) {
@@ -220,7 +223,7 @@ pub const SelectionOptions = struct {
     frontier_index: ?usize = null,
 };
 
-pub fn PlanCandidate(comptime capacity: Graph.Capacity) type {
+pub fn PlanCandidate(comptime capacity: ?Graph.Capacity) type {
     return struct {
         executable: ProgramFactory(capacity, Execution.Op),
         lifetimes: []const Lifetime = &.{},
@@ -235,7 +238,7 @@ pub fn PlanCandidate(comptime capacity: Graph.Capacity) type {
     };
 }
 
-pub fn CandidateSet(comptime capacity: Graph.Capacity) type {
+pub fn CandidateSet(comptime capacity: ?Graph.Capacity) type {
     return struct {
         const Self = @This();
         pub const Candidate = PlanCandidate(capacity);
@@ -248,7 +251,7 @@ pub fn CandidateSet(comptime capacity: Graph.Capacity) type {
         /// candidate and evict the weakest remaining balanced candidate.
         pub fn insert(set: *Self, proposed: Candidate) void {
             const retained = proposed;
-            const candidate = &retained;
+            const candidate = Memory.freeze(retained);
             for (set.candidates[0..set.count], 0..) |existing, index| {
                 if (sameExecutable(&existing.?.executable, &candidate.executable)) {
                     if (candidate.cost.preferredTo(existing.?.cost) or
@@ -267,14 +270,14 @@ pub fn CandidateSet(comptime capacity: Graph.Capacity) type {
         /// absent from every earlier candidate, including evicted entries.
         pub fn insertDistinct(set: *Self, proposed: Candidate) void {
             const retained = proposed;
-            const candidate = &retained;
+            const candidate = Memory.freeze(retained);
 
             if (set.count == max_candidates) {
                 var pool: [max_candidates + 1]?*const Candidate = undefined;
                 @memcpy(pool[0..max_candidates], &set.candidates);
                 pool[max_candidates] = candidate;
                 var protected: [max_candidates + 1]bool = @splat(false);
-                inline for (std.meta.tags(OptimizationTarget)) |target| {
+                for (std.meta.tags(OptimizationTarget)) |target| {
                     protected[bestOf(&pool, target)] = true;
                 }
                 const bounds = minima(&pool);
@@ -292,12 +295,12 @@ pub fn CandidateSet(comptime capacity: Graph.Capacity) type {
             set.count += 1;
         }
 
-        pub fn bestIndex(comptime set: Self, comptime target: OptimizationTarget) usize {
-            if (set.count == 0) @compileError("executable search produced no candidates");
+        pub fn bestIndex(set: Self, target: OptimizationTarget) usize {
+            if (set.count == 0) Memory.fail("executable search produced no candidates");
             return bestOf(set.candidates[0..set.count], target);
         }
 
-        fn bestOf(comptime entries: []const ?*const Candidate, comptime target: OptimizationTarget) usize {
+        fn bestOf(entries: []const ?*const Candidate, target: OptimizationTarget) usize {
             const bounds = minima(entries);
             var best_index: usize = 0;
             for (1..entries.len) |index| {
@@ -308,7 +311,7 @@ pub fn CandidateSet(comptime capacity: Graph.Capacity) type {
 
         const Minima = struct { work: u128, peak: usize, code: usize };
 
-        fn minima(comptime entries: []const ?*const Candidate) Minima {
+        fn minima(entries: []const ?*const Candidate) Minima {
             var result: Minima = .{
                 .work = entries[0].?.cost.estimated_runtime_work,
                 .peak = entries[0].?.cost.peak_memory_bytes,
@@ -380,46 +383,7 @@ pub fn CandidateSet(comptime capacity: Graph.Capacity) type {
         }
 
         fn equalStructure(lhs: anytype, rhs: @TypeOf(lhs)) bool {
-            const T = @TypeOf(lhs);
-            switch (@typeInfo(T)) {
-                .@"struct" => |info| {
-                    if (info.layout == .@"packed") return lhs == rhs;
-                    inline for (info.field_names) |name| {
-                        if (!equalStructure(@field(lhs, name), @field(rhs, name))) return false;
-                    }
-                    return true;
-                },
-                .@"union" => |info| {
-                    const Tag = info.tag_type orelse return std.meta.eql(lhs, rhs);
-                    const lhs_tag: Tag = lhs;
-                    const rhs_tag: Tag = rhs;
-                    if (lhs_tag != rhs_tag) return false;
-                    return switch (lhs) {
-                        inline else => |value, tag| equalStructure(value, @field(rhs, @tagName(tag))),
-                    };
-                },
-                .array => {
-                    for (lhs, rhs) |left, right| {
-                        if (!equalStructure(left, right)) return false;
-                    }
-                    return true;
-                },
-                .pointer => |info| {
-                    if (info.size != .slice) return lhs == rhs;
-                    if (lhs.len != rhs.len) return false;
-                    if (lhs.ptr == rhs.ptr) return true;
-                    for (lhs, rhs) |left, right| {
-                        if (!equalStructure(left, right)) return false;
-                    }
-                    return true;
-                },
-                .optional => {
-                    const left = lhs orelse return rhs == null;
-                    const right = rhs orelse return false;
-                    return equalStructure(left, right);
-                },
-                else => return std.meta.eql(lhs, rhs),
-            }
+            return Structural.equal(lhs, rhs);
         }
 
         fn tieBreak(candidate: *const Candidate, current: *const Candidate) bool {
@@ -466,13 +430,13 @@ pub fn CandidateSet(comptime capacity: Graph.Capacity) type {
 
 /// Build a bounded set of distinct executable programs and perform exact
 /// lifetime and storage planning for each.
-pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
+pub fn ExecutableSearch(comptime capacity: ?Graph.Capacity) type {
     return struct {
         const Program = ProgramFactory(capacity, Execution.Op);
         const SemanticFacts = Analysis.Facts(capacity);
-        const FusionCandidates = Analysis.FusionCandidates(capacity.max_nodes);
+        const FusionCandidates = Analysis.FusionCandidates(Memory.bound(capacity, "max_nodes"));
         const LayoutCandidates = Analysis.LayoutCandidates(capacity);
-        const RemapCandidates = Analysis.RemapCandidates(capacity.max_nodes);
+        const RemapCandidates = Analysis.RemapCandidates(Memory.bound(capacity, "max_nodes"));
         const CandidateType = PlanCandidate(capacity);
         const Result = SearchResult(capacity);
         const max_representation_candidates = 24;
@@ -488,7 +452,7 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
 
         /// Only identical physical programs can share validation, lifetimes,
         /// storage, and cost. Search provenance remains specific to each attempt.
-        fn completedMatch(comptime completed: []const ?*const CandidateType, comptime executable: *const Program) ?*const CandidateType {
+        fn completedMatch(completed: []const ?*const CandidateType, executable: *const Program) ?*const CandidateType {
             for (completed) |entry| {
                 const candidate = entry.?;
                 if (CandidateSet(capacity).sameExecutable(&candidate.executable, executable)) return candidate;
@@ -498,7 +462,7 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
 
         /// A schedule's node order completely determines reordering of the
         /// same base program, regardless of the policy that produced it.
-        fn earlierSchedule(comptime schedules: anytype, comptime index: usize) ?usize {
+        fn earlierSchedule(schedules: anytype, index: usize) ?usize {
             const current = schedules[index];
             for (0..index) |earlier| {
                 const prior = schedules[earlier];
@@ -512,12 +476,12 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
         }
 
         fn withProvenance(
-            comptime completed: *const CandidateType,
-            comptime origin: Origin,
-            comptime fusion_regime: ?Analysis.FusionRegime,
-            comptime layout_regime: ?Analysis.LayoutRegime,
-            comptime remap_regime: ?Analysis.RemapRegime,
-            comptime schedule: Scheduling.Kind,
+            completed: *const CandidateType,
+            origin: Origin,
+            fusion_regime: ?Analysis.FusionRegime,
+            layout_regime: ?Analysis.LayoutRegime,
+            remap_regime: ?Analysis.RemapRegime,
+            schedule: Scheduling.Kind,
         ) CandidateType {
             var candidate = completed.*;
             candidate.origin = origin;
@@ -530,19 +494,24 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
 
         const Choice = union(enum) {
             layout: struct { source: *const Analysis.LayoutSelection(capacity), region: usize, destination: usize },
-            reduction: struct { source: *const Analysis.FusionSelection(capacity.max_nodes), region: usize, destination: usize },
-            map: struct { source: *const Analysis.FusionSelection(capacity.max_nodes), region: usize, destination: usize },
-            remap: struct { source: *const Analysis.RemapSelection(capacity.max_nodes), region: usize, destination: usize },
+            reduction: struct { source: *const Analysis.FusionSelection(Memory.bound(capacity, "max_nodes")), region: usize, destination: usize },
+            map: struct { source: *const Analysis.FusionSelection(Memory.bound(capacity, "max_nodes")), region: usize, destination: usize },
+            remap: struct { source: *const Analysis.RemapSelection(Memory.bound(capacity, "max_nodes")), region: usize, destination: usize },
             contraction: struct { node: usize, strategy: Contraction.Plan.Strategy },
         };
 
         const ChoiceNode = struct { value: Choice, previous: ?*const @This() };
 
         const Materialized = struct {
-            fusion_regions: Analysis.FusionSelection(capacity.max_nodes) = .{},
+            fusion_regions: Analysis.FusionSelection(Memory.bound(capacity, "max_nodes")) = .{},
             layout_regions: Analysis.LayoutSelection(capacity) = .{},
-            remap_regions: Analysis.RemapSelection(capacity.max_nodes) = .{},
-            contraction_strategies: [capacity.max_nodes]?Contraction.Plan.Strategy = @splat(null),
+            remap_regions: Analysis.RemapSelection(Memory.bound(capacity, "max_nodes")) = .{},
+            contraction_strategies: Memory.Array(?Contraction.Plan.Strategy, if (capacity) |c| c.max_nodes else null) = if (capacity != null) @splat(null) else &.{},
+            pub fn workspace(value: @This()) @This() {
+                var result = value;
+                result.contraction_strategies = Memory.array(?Contraction.Plan.Strategy, if (capacity) |c| c.max_nodes else null, Memory.sizes().max_nodes, null);
+                return result;
+            }
         };
 
         const Representation = struct {
@@ -551,9 +520,9 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
             fusion_map_count: usize = 0,
             layout_region_count: usize = 0,
             remap_region_count: usize = 0,
-            claimed_nodes: Set(capacity.max_nodes) = .{},
-            claimed_tensors: Set(capacity.max_tensors) = .{},
-            claimed_contractions: Set(capacity.max_nodes) = .{},
+            claimed_nodes: Set(Memory.bound(capacity, "max_nodes")) = .{},
+            claimed_tensors: Set(Memory.bound(capacity, "max_tensors")) = .{},
+            claimed_contractions: Set(Memory.bound(capacity, "max_nodes")) = .{},
             contraction_strategy_mask: u16 = 0,
             discovered_reduction: bool = false,
             fusion_hash: u64 = 0,
@@ -575,13 +544,13 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
                 return if (representation.remap_region_count != 0) .composed else .direct;
             }
 
-            fn layoutRegime(representation: *const @This(), comptime candidates: LayoutCandidates, comptime selection: Analysis.LayoutSelection(capacity)) Analysis.LayoutRegime {
+            fn layoutRegime(representation: *const @This(), candidates: LayoutCandidates, selection: Analysis.LayoutSelection(capacity)) Analysis.LayoutRegime {
                 if (representation.layout_region_count == 0) return .canonical;
                 for (1..candidates.count) |index| {
                     const candidate = candidates.values[index].?;
                     var equal = true;
                     for (selection.results, candidate.regions.results) |lhs, rhs| {
-                        if (!std.meta.eql(lhs, rhs)) {
+                        if (!Structural.equal(lhs, rhs)) {
                             equal = false;
                             break;
                         }
@@ -594,7 +563,7 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
 
         fn appendChoice(candidate: *Representation, choice: Choice) void {
             const link: ChoiceNode = .{ .value = choice, .previous = candidate.choices };
-            candidate.choices = &link;
+            candidate.choices = Memory.freeze(link);
         }
 
         fn hashWord(seed: u64, value: usize) u64 {
@@ -605,7 +574,7 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
             return hashWord(hashWord(hashWord(14695981039346656037, kind), destination), id);
         }
 
-        fn layoutResultHash(id: usize, result: Analysis.LayoutResult(capacity.max_rank)) u64 {
+        fn layoutResultHash(id: usize, result: Analysis.LayoutResult(Memory.rank(capacity))) u64 {
             var hash = assignmentHash(3, id, result.layout.offset);
             for (result.layout.strides) |stride| {
                 hash = hashWord(hash, @bitCast(stride));
@@ -614,7 +583,7 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
         }
 
         pub fn materialize(representation: *const Representation) Materialized {
-            var result: Materialized = .{};
+            var result: Materialized = Memory.init(Materialized);
             var cursor = representation.choices;
             while (cursor) |link| : (cursor = link.previous) {
                 switch (link.value) {
@@ -661,17 +630,23 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
             protected_count: usize = 1,
             attempts: usize = 0,
             attempt_limit: usize = 1024,
+            interrupt: ?*const Interrupt = null,
+
+            fn atLimit(set: *const @This()) bool {
+                return set.attempts >= set.attempt_limit or
+                    (if (set.interrupt) |interrupt| interrupt.isRequested() else false);
+            }
 
             fn tryBranch(set: *@This()) bool {
-                if (set.attempts >= set.attempt_limit) return false;
+                if (set.atLimit()) return false;
                 set.attempts += 1;
                 return true;
             }
 
             fn init() @This() {
-                var result: @This() = .{};
+                var result: @This() = Memory.init(@This());
                 const baseline: Representation = .{};
-                result.values[0] = &baseline;
+                result.values[0] = Memory.freeze(baseline);
                 result.count = 1;
                 return result;
             }
@@ -693,7 +668,7 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
                 return order;
             }
 
-            fn insert(set: *@This(), comptime graph: anytype, proposed: *const Representation) void {
+            fn insert(set: *@This(), graph: anytype, proposed: *const Representation) void {
                 var candidate = proposed.*;
                 for (set.values[0..set.count]) |existing| {
                     if (sameRepresentation(existing.?, &candidate)) return;
@@ -703,7 +678,7 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
                 candidate.local_cost = Analysis.LocalCost.finish(candidate.local_cost);
                 const retained = candidate;
                 if (set.count < max_representation_candidates) {
-                    set.values[set.count] = &retained;
+                    set.values[set.count] = Memory.freeze(retained);
                     set.count += 1;
                     return;
                 }
@@ -714,7 +689,7 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
                 const candidate_class = policyClass(&candidate);
                 for (set.values[set.protected_count..set.count], set.protected_count..) |value, index| {
                     if (policyClass(value.?) != candidate_class or !sameBoundary(value.?, &candidate)) continue;
-                    if (locallyBetter(&candidate, value.?)) set.values[index] = &retained;
+                    if (locallyBetter(&candidate, value.?)) set.values[index] = Memory.freeze(retained);
                     return;
                 }
                 var worst_index: ?usize = null;
@@ -738,35 +713,35 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
                 }
                 if (worst_index) |index| {
                     if (policyClass(set.values[index].?) != candidate_class or locallyBetter(&candidate, set.values[index].?)) {
-                        set.values[index] = &retained;
+                        set.values[index] = Memory.freeze(retained);
                     }
                 }
             }
         };
 
         pub fn search(
-            comptime SourcePlan: type,
-            comptime SemanticValidated: type,
-            comptime semantic_analysis: SemanticFacts,
-            comptime fusion_candidates: FusionCandidates,
-            comptime layout_candidates: LayoutCandidates,
-            comptime remap_candidates: RemapCandidates,
-            comptime contraction_candidates: Analysis.ContractionCandidates(capacity),
-            comptime output_binding: Output.Binding,
+            SourcePlan: anytype,
+            SemanticValidated: anytype,
+            semantic_analysis: SemanticFacts,
+            fusion_candidates: FusionCandidates,
+            layout_candidates: LayoutCandidates,
+            remap_candidates: RemapCandidates,
+            contraction_candidates: Analysis.ContractionCandidates(capacity),
+            output_binding: Output.Binding,
             comptime diagnostics: Diagnostics.Options,
-            comptime options: Options,
+            options: Options,
         ) Result {
-            if (options.max_executables == 0) @compileError("search.max_executables must be at least one");
+            if (options.max_executables == 0) Memory.fail("search.max_executables must be at least one");
             const Trace = Diagnostics.Trace(diagnostics);
-            const masked_fusion_required = comptime requiresMaskedFusion(SemanticValidated.graph, semantic_analysis);
             Trace.begin(.search_composition);
-            const representations = if (options.max_executables == 1 and !masked_fusion_required)
+            const representations = if (options.max_executables == 1 or stopRequested(options))
                 RepresentationSet.init()
             else
                 composeRepresentationsWithOptions(SemanticValidated.graph, fusion_candidates, layout_candidates, remap_candidates, contraction_candidates, options);
             Trace.end(.search_composition, .{ .representations = representations.count, .attempts = representations.attempts, .limit_reached = representations.attempts >= options.max_composition_attempts, .state_bytes = @sizeOf(Representation), .set_bytes = @sizeOf(RepresentationSet) });
             var result: Result = undefined;
             result.frontier = .{};
+            result.interrupted = stopRequested(options);
             result.generated_count = 0;
             result.composition_attempts = representations.attempts;
             result.composition_limit_reached = representations.attempts >= options.max_composition_attempts;
@@ -776,77 +751,84 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
             result.remap_candidate_count = remap_candidates.count;
             result.contraction_candidate_count = contraction_candidates.count;
             result.generated_contraction_strategies = @splat(false);
-            var completed: [options.max_executables]?*const CandidateType = @splat(null);
+            const completed = Memory.alloc(?*const CandidateType, options.max_executables);
+            @memset(completed, null);
             var completed_count: usize = 0;
 
             Trace.begin(.search_reference);
-            if (!masked_fusion_required) {
-                Trace.begin(.reference_scheduling);
-                const reference_schedules = Scheduling.Scheduling(capacity).enumerateWithDependenciesLimited(
-                    SemanticValidated.graph,
-                    semantic_analysis.dependencies,
-                    @min(3, @max(1, options.max_executables - 1)),
-                );
-                Trace.end(.reference_scheduling, .{ .schedules = reference_schedules.len });
-                Trace.begin(.reference_construction);
-                const reference_program = Scheduling.Reference(capacity).plan(SemanticValidated.graph, reference_schedules[0]);
-                Trace.end(.reference_construction, .{ .nodes = reference_program.node_ct, .program_bytes = @sizeOf(@TypeOf(reference_program)) });
-                Trace.begin(.candidate_validation);
-                _ = validation.FinalValidation(capacity).validate(reference_program);
-                Trace.end(.candidate_validation, .{ .origin = Origin.reference, .nodes = reference_program.node_ct });
-                Trace.begin(.candidate_outputs);
-                const ReferenceOutputs = Output.Plan(reference_program, output_binding);
-                Trace.end(.candidate_outputs, .{ .origin = Origin.reference, .plan_type_bytes = @sizeOf(ReferenceOutputs) });
-                const reference_persistent_bytes = persistentBytes(reference_program, SourcePlan, ReferenceOutputs);
-                Trace.begin(.reference_cost);
-                const reference_invariant = estimateInvariant(reference_program);
-                Trace.end(.reference_cost, .{ .arithmetic = reference_invariant.arithmetic_work, .access = reference_invariant.access_work, .register_pressure = reference_invariant.register_pressure_work });
-                var reference_candidates: [reference_schedules.len]?*const CandidateType = @splat(null);
-                inline for (reference_schedules, 0..) |schedule, schedule_index| {
-                    // Reserve a slot for the greedy optimized anchor when capped.
-                    if (result.generated_count >= @max(1, options.max_executables - 1)) break;
-                    const completed_before = completed_count;
-                    const candidate = if (earlierSchedule(reference_schedules, schedule_index)) |earlier|
-                        withProvenance(reference_candidates[earlier].?, .reference, null, null, null, schedule.kind)
-                    else blk: {
-                        const executable = if (schedule_index == 0) reference_program else built: {
-                            Trace.begin(.reference_construction);
-                            const value = Scheduling.Reference(capacity).plan(SemanticValidated.graph, schedule);
-                            Trace.end(.reference_construction, .{ .nodes = value.node_ct, .program_bytes = @sizeOf(@TypeOf(value)) });
-                            break :built value;
-                        };
-                        if (completedMatch(completed[0..completed_count], &executable)) |match| {
-                            break :blk withProvenance(match, .reference, null, null, null, schedule.kind);
-                        }
-                        const fresh = complete(SourcePlan, ReferenceOutputs, executable, reference_invariant, reference_persistent_bytes, .reference, null, null, null, schedule.kind, diagnostics);
-                        const retained = fresh;
-                        completed[completed_count] = &retained;
-                        completed_count += 1;
-                        break :blk fresh;
-                    };
-                    const retained = candidate;
-                    reference_candidates[schedule_index] = &retained;
-                    if (schedule_index == 0) result.reference = candidate;
-                    if (completed_count != completed_before)
-                        result.frontier.insertDistinct(candidate)
-                    else
-                        result.frontier.insert(candidate);
-                    result.generated_count += 1;
+            Trace.begin(.reference_scheduling);
+            const reference_schedules = Scheduling.Scheduling(capacity).enumerateRuntime(
+                SemanticValidated.graph,
+                semantic_analysis.dependencies,
+                @min(3, @max(1, options.max_executables - 1)),
+            );
+            Trace.end(.reference_scheduling, .{ .schedules = reference_schedules.len });
+            Trace.begin(.reference_construction);
+            const reference_program = Scheduling.Reference(capacity).plan(SemanticValidated.graph, reference_schedules[0]);
+            Trace.end(.reference_construction, .{ .nodes = reference_program.node_ct, .program_bytes = @sizeOf(@TypeOf(reference_program)) });
+            Trace.begin(.candidate_validation);
+            validation.FinalValidation(capacity).check(reference_program);
+            Trace.end(.candidate_validation, .{ .origin = Origin.reference, .nodes = reference_program.node_ct });
+            Trace.begin(.candidate_outputs);
+            const ReferenceOutputs = Output.plan(capacity, reference_program, output_binding);
+            Trace.end(.candidate_outputs, .{ .origin = Origin.reference, .plan_type_bytes = @sizeOf(@TypeOf(ReferenceOutputs)) });
+            const reference_persistent_bytes = persistentBytes(reference_program, SourcePlan, ReferenceOutputs);
+            Trace.begin(.reference_cost);
+            const reference_invariant = estimateInvariant(reference_program);
+            Trace.end(.reference_cost, .{ .arithmetic = reference_invariant.arithmetic_work, .access = reference_invariant.access_work, .register_pressure = reference_invariant.register_pressure_work });
+            var reference_candidates: [3]?*const CandidateType = @splat(null);
+            for (reference_schedules, 0..) |schedule, schedule_index| {
+                if (result.generated_count > 0 and stopRequested(options)) {
+                    result.interrupted = true;
+                    break;
                 }
+                // Reserve a slot for the greedy optimized anchor when capped.
+                if (result.generated_count >= @max(1, options.max_executables - 1)) break;
+                const completed_before = completed_count;
+                const candidate = if (earlierSchedule(reference_schedules, schedule_index)) |earlier|
+                    withProvenance(reference_candidates[earlier].?, .reference, null, null, null, schedule.kind)
+                else blk: {
+                    const executable = if (schedule_index == 0) reference_program else built: {
+                        Trace.begin(.reference_construction);
+                        const value = Scheduling.Reference(capacity).plan(SemanticValidated.graph, schedule);
+                        Trace.end(.reference_construction, .{ .nodes = value.node_ct, .program_bytes = @sizeOf(@TypeOf(value)) });
+                        break :built value;
+                    };
+                    if (completedMatch(completed[0..completed_count], &executable)) |match| {
+                        break :blk withProvenance(match, .reference, null, null, null, schedule.kind);
+                    }
+                    const fresh = complete(SourcePlan, ReferenceOutputs, executable, reference_invariant, reference_persistent_bytes, .reference, null, null, null, schedule.kind, diagnostics);
+                    const retained = fresh;
+                    completed[completed_count] = Memory.freeze(retained);
+                    completed_count += 1;
+                    break :blk fresh;
+                };
+                const retained = candidate;
+                reference_candidates[schedule_index] = Memory.freeze(retained);
+                if (schedule_index == 0) result.reference = candidate;
+                if (completed_count != completed_before)
+                    result.frontier.insertDistinct(candidate)
+                else
+                    result.frontier.insert(candidate);
+                result.generated_count += 1;
             }
 
-            Trace.end(.search_reference, .{ .generated = result.generated_count, .masked_fusion_required = masked_fusion_required, .frontier_bytes = @sizeOf(@TypeOf(result.frontier)) });
+            Trace.end(.search_reference, .{ .generated = result.generated_count, .frontier_bytes = @sizeOf(@TypeOf(result.frontier)) });
 
             const generation_order = representations.generationOrder();
-            inline for (generation_order[0..representations.count]) |representation_index| {
+            for (generation_order[0..representations.count], 0..) |representation_index, generation_index| {
+                if (result.generated_count > 0 and stopRequested(options)) {
+                    result.interrupted = true;
+                    break;
+                }
                 if (result.generated_count >= options.max_executables) break;
                 // The compatible anchor goes first, then locally ranked alternatives.
                 const representation = representations.values[representation_index].?;
                 const selections = materialize(representation);
-                if (masked_fusion_required and !respectsMaskedFusion(SemanticValidated.graph, semantic_analysis, selections.fusion_regions)) continue;
                 const fusion_regime = representation.fusionRegime();
                 const layout_regime = representation.layoutRegime(layout_candidates, selections.layout_regions);
                 const remap_regime = representation.remapRegime();
+                Trace.begin(.search_representation);
                 Trace.begin(.search_layout);
                 const layout_graph = if (selections.layout_regions.region_count == 0)
                     SemanticValidated.graph
@@ -854,10 +836,8 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
                     Analysis.LayoutAnalysis(capacity).applySelection(SemanticValidated.graph, selections.layout_regions);
                 Trace.end(.search_layout, .{ .representation = representation_index, .nodes = layout_graph.node_ct });
                 Trace.begin(.search_validation);
-                const LayoutValidated = if (selections.layout_regions.region_count == 0)
-                    SemanticValidated
-                else
-                    validation.Validation(capacity).validate(layout_graph);
+                if (selections.layout_regions.region_count != 0) validation.Validation(capacity).check(layout_graph);
+                const LayoutValidated = .{ .graph = layout_graph };
                 Trace.end(.search_validation, .{ .representation = representation_index, .nodes = LayoutValidated.graph.node_ct });
                 Trace.begin(.search_lowering);
                 const base_executable = Planning.Lowering(capacity).lower(
@@ -866,14 +846,19 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
                     selections.fusion_regions,
                     selections.remap_regions,
                     selections.contraction_strategies,
+                    diagnostics,
                 );
                 Trace.end(.search_lowering, .{ .representation = representation_index, .nodes = base_executable.node_ct });
+                Trace.begin(.planned_validation);
                 Trace.begin(.candidate_validation);
-                _ = validation.FinalValidation(capacity).validate(base_executable);
+                validation.FinalValidation(capacity).check(base_executable);
                 Trace.end(.candidate_validation, .{ .origin = Origin.planned, .representation = representation_index, .nodes = base_executable.node_ct });
+                Trace.end(.planned_validation, .{ .representation = representation_index, .nodes = base_executable.node_ct });
+                Trace.begin(.planned_outputs);
                 Trace.begin(.candidate_outputs);
-                const RepresentationOutputs = Output.Plan(base_executable, output_binding);
-                Trace.end(.candidate_outputs, .{ .origin = Origin.planned, .representation = representation_index, .plan_type_bytes = @sizeOf(RepresentationOutputs) });
+                const RepresentationOutputs = Output.plan(capacity, base_executable, output_binding);
+                Trace.end(.candidate_outputs, .{ .origin = Origin.planned, .representation = representation_index, .plan_type_bytes = @sizeOf(@TypeOf(RepresentationOutputs)) });
+                Trace.end(.planned_outputs, .{ .representation = representation_index, .plan_type_bytes = @sizeOf(@TypeOf(RepresentationOutputs)) });
                 const representation_persistent_bytes = persistentBytes(base_executable, SourcePlan, RepresentationOutputs);
                 Trace.begin(.representation_cost);
                 const invariant_cost = estimateInvariant(base_executable);
@@ -894,10 +879,14 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
                     }
                 }
                 Trace.begin(.search_scheduling);
-                const schedules = Scheduling.ExecutableScheduling(capacity).enumerateLimited(base_executable, @min(3, options.max_executables - result.generated_count));
+                const schedules = Scheduling.ExecutableScheduling(capacity).enumerateRuntime(base_executable, @min(3, options.max_executables - result.generated_count));
                 Trace.end(.search_scheduling, .{ .representation = representation_index, .schedules = schedules.len });
-                var scheduled_candidates: [schedules.len]?*const CandidateType = @splat(null);
-                inline for (schedules, 0..) |schedule, schedule_index| {
+                var scheduled_candidates: [3]?*const CandidateType = @splat(null);
+                for (schedules, 0..) |schedule, schedule_index| {
+                    if (result.generated_count > 0 and stopRequested(options)) {
+                        result.interrupted = true;
+                        break;
+                    }
                     if (result.generated_count >= options.max_executables) break;
                     const completed_before = completed_count;
                     const candidate = if (earlierSchedule(schedules, schedule_index)) |earlier|
@@ -935,101 +924,60 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
                             diagnostics,
                         );
                         const retained = fresh;
-                        completed[completed_count] = &retained;
+                        completed[completed_count] = Memory.freeze(retained);
                         completed_count += 1;
                         break :blk fresh;
                     };
                     const retained = candidate;
-                    scheduled_candidates[schedule_index] = &retained;
-                    if (result.generated_count == 0) result.reference = candidate;
+                    scheduled_candidates[schedule_index] = Memory.freeze(retained);
                     if (completed_count != completed_before)
                         result.frontier.insertDistinct(candidate)
                     else
                         result.frontier.insert(candidate);
                     result.generated_count += 1;
                 }
+                Trace.endAt(.search_representation, generation_index + 1, .{ .representation = representation_index, .generated = result.generated_count, .retained = result.frontier.count });
             }
 
             result.executable_limit_reached = result.generated_count >= options.max_executables;
             return result;
         }
 
-        fn maskedWhereProducer(comptime graph: anytype, comptime analysis: SemanticFacts, comptime reduction_node_id: usize) ?usize {
-            const reduction_node = graph.nodes[reduction_node_id].?;
-            const reduction_compute = switch (reduction_node.op) {
-                .compute => |compute| compute,
-                .view => return null,
-            };
-            if (@import("../operations/reduction.zig").fromCompute(reduction_compute) == null) return null;
-            const input_id = graph.input_refs[reduction_node.input_start].?;
-            if (analysis.use_counts[input_id] != 1 or analysis.is_output[input_id]) return null;
-            const producer_id = switch (graph.tensors[input_id].?.origin) {
-                .node => |id| id,
-                else => return null,
-            };
-            const producer = graph.nodes[producer_id].?;
-            if (producer.op != .compute or producer.op.compute != .where) return null;
-            for (1..3) |branch| {
-                const branch_id = graph.input_refs[producer.input_start + branch].?;
-                switch (graph.tensors[branch_id].?.origin) {
-                    .literal => |literal| if (literal.bits == 0) return producer_id,
-                    else => {},
-                }
-            }
-            return null;
-        }
-
-        fn requiresMaskedFusion(comptime graph: anytype, comptime analysis: SemanticFacts) bool {
-            for (0..graph.node_ct) |node_id| {
-                if (maskedWhereProducer(graph, analysis, node_id) != null) return true;
-            }
-            return false;
-        }
-
-        fn respectsMaskedFusion(comptime graph: anytype, comptime analysis: SemanticFacts, comptime selection: Analysis.FusionSelection(capacity.max_nodes)) bool {
-            for (0..graph.node_ct) |node_id| {
-                const producer_id = maskedWhereProducer(graph, analysis, node_id) orelse continue;
-                const reduction_region = selection.node_region[node_id] orelse return false;
-                const where_region = selection.node_region[producer_id] orelse return false;
-                if (!std.meta.eql(reduction_region, where_region)) return false;
-            }
-            return true;
-        }
-
         pub fn composeRepresentations(
-            comptime semantic_graph: Graph.Graph(capacity, @import("../operations/semantic.zig").Op),
-            comptime fusion_candidates: FusionCandidates,
-            comptime layout_candidates: LayoutCandidates,
-            comptime remap_candidates: RemapCandidates,
-            comptime contraction_candidates: Analysis.ContractionCandidates(capacity),
+            semantic_graph: Graph.Graph(capacity, @import("../operations/semantic.zig").Op),
+            fusion_candidates: FusionCandidates,
+            layout_candidates: LayoutCandidates,
+            remap_candidates: RemapCandidates,
+            contraction_candidates: Analysis.ContractionCandidates(capacity),
         ) RepresentationSet {
             return composeRepresentationsWithOptions(semantic_graph, fusion_candidates, layout_candidates, remap_candidates, contraction_candidates, .{});
         }
 
         pub fn composeRepresentationsWithOptions(
-            comptime semantic_graph: Graph.Graph(capacity, @import("../operations/semantic.zig").Op),
-            comptime fusion_candidates: FusionCandidates,
-            comptime layout_candidates: LayoutCandidates,
-            comptime remap_candidates: RemapCandidates,
-            comptime contraction_candidates: Analysis.ContractionCandidates(capacity),
-            comptime options: Options,
+            semantic_graph: Graph.Graph(capacity, @import("../operations/semantic.zig").Op),
+            fusion_candidates: FusionCandidates,
+            layout_candidates: LayoutCandidates,
+            remap_candidates: RemapCandidates,
+            contraction_candidates: Analysis.ContractionCandidates(capacity),
+            options: Options,
         ) RepresentationSet {
             var representations = RepresentationSet.init();
             representations.attempt_limit = options.max_composition_attempts;
+            representations.interrupt = options.interrupt;
 
             // Preserve one maximally compatible anchor before bounded local
             // branching. It represents the coherent set discovered by the
             // analyses and prevents a collection of small partial choices
             // from displacing a useful whole-program composition.
-            var anchor: Representation = .{};
+            var anchor: Representation = Memory.init(Representation);
             for (1..layout_candidates.count) |candidate_index| {
-                const selection = &layout_candidates.values[candidate_index].?.regions;
+                const selection = Memory.freeze(layout_candidates.values[candidate_index].?.regions);
                 for (0..selection.region_count) |region_id| {
                     _ = claimLayoutRegion(&anchor, selection, region_id);
                 }
             }
             for (1..fusion_candidates.count) |candidate_index| {
-                const selection = &fusion_candidates.values[candidate_index].?.regions;
+                const selection = Memory.freeze(fusion_candidates.values[candidate_index].?.regions);
                 for (0..selection.region_count) |region_id| {
                     if (hasReductionRegion(selection, region_id)) {
                         _ = claimFusionRegion(&anchor, selection, .{ .reduction = region_id });
@@ -1040,7 +988,7 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
                 }
             }
             for (1..remap_candidates.count) |candidate_index| {
-                const selection = &remap_candidates.values[candidate_index].?.regions;
+                const selection = Memory.freeze(remap_candidates.values[candidate_index].?.regions);
                 for (0..selection.region_count) |region_id| {
                     _ = claimRemapRegion(&anchor, selection, region_id);
                 }
@@ -1051,41 +999,41 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
             }
 
             for (1..layout_candidates.count) |candidate_index| {
-                const selection = &layout_candidates.values[candidate_index].?.regions;
+                const selection = Memory.freeze(layout_candidates.values[candidate_index].?.regions);
                 for (0..selection.region_count) |region_id| {
-                    if (representations.attempts >= representations.attempt_limit) return representations;
+                    if (representations.atLimit()) return representations;
                     branchLayout(&representations, semantic_graph, selection, region_id);
-                    if (representations.attempts >= representations.attempt_limit) return representations;
+                    if (representations.atLimit()) return representations;
                 }
             }
 
             for (0..contraction_candidates.count) |candidate_index| {
-                if (representations.attempts >= representations.attempt_limit) return representations;
+                if (representations.atLimit()) return representations;
                 branchContraction(&representations, semantic_graph, contraction_candidates.values[candidate_index].?);
-                if (representations.attempts >= representations.attempt_limit) return representations;
+                if (representations.atLimit()) return representations;
             }
 
             for (1..fusion_candidates.count) |candidate_index| {
-                const selection = &fusion_candidates.values[candidate_index].?.regions;
+                const selection = Memory.freeze(fusion_candidates.values[candidate_index].?.regions);
                 for (0..selection.region_count) |region_id| {
                     if (!hasReductionRegion(selection, region_id)) continue;
-                    if (representations.attempts >= representations.attempt_limit) return representations;
+                    if (representations.atLimit()) return representations;
                     branchReduction(&representations, semantic_graph, selection, region_id);
-                    if (representations.attempts >= representations.attempt_limit) return representations;
+                    if (representations.atLimit()) return representations;
                 }
                 for (0..selection.map_count) |map_id| {
-                    if (representations.attempts >= representations.attempt_limit) return representations;
+                    if (representations.atLimit()) return representations;
                     branchMap(&representations, semantic_graph, selection, map_id);
-                    if (representations.attempts >= representations.attempt_limit) return representations;
+                    if (representations.atLimit()) return representations;
                 }
             }
 
             for (1..remap_candidates.count) |candidate_index| {
-                const selection = &remap_candidates.values[candidate_index].?.regions;
+                const selection = Memory.freeze(remap_candidates.values[candidate_index].?.regions);
                 for (0..selection.region_count) |region_id| {
-                    if (representations.attempts >= representations.attempt_limit) return representations;
+                    if (representations.atLimit()) return representations;
                     branchRemap(&representations, semantic_graph, selection, region_id);
-                    if (representations.attempts >= representations.attempt_limit) return representations;
+                    if (representations.atLimit()) return representations;
                 }
             }
             return representations;
@@ -1093,7 +1041,7 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
 
         fn branchContraction(
             representations: *RepresentationSet,
-            comptime semantic_graph: Graph.Graph(capacity, @import("../operations/semantic.zig").Op),
+            semantic_graph: Graph.Graph(capacity, @import("../operations/semantic.zig").Op),
             policy: Analysis.ContractionPolicy,
         ) void {
             const existing = representations.*;
@@ -1122,7 +1070,7 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
         }
 
         /// Resolve only the descriptor needed for admission; do not materialize a graph.
-        fn selectedTensor(comptime graph: anytype, representation: *const Representation, tensor_id: usize) @TypeOf(graph.tensors[0].?) {
+        fn selectedTensor(graph: anytype, representation: *const Representation, tensor_id: usize) @TypeOf(graph.tensors[0].?) {
             var info = graph.tensors[tensor_id].?;
             var cursor = representation.choices;
             while (cursor) |link| : (cursor = link.previous) {
@@ -1142,7 +1090,7 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
 
         fn branchLayout(
             representations: *RepresentationSet,
-            comptime semantic_graph: anytype,
+            semantic_graph: anytype,
             source: *const Analysis.LayoutSelection(capacity),
             source_region: usize,
         ) void {
@@ -1160,8 +1108,8 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
 
         fn branchReduction(
             representations: *RepresentationSet,
-            comptime semantic_graph: anytype,
-            source: *const Analysis.FusionSelection(capacity.max_nodes),
+            semantic_graph: anytype,
+            source: *const Analysis.FusionSelection(Memory.bound(capacity, "max_nodes")),
             source_region: usize,
         ) void {
             const existing = representations.*;
@@ -1178,8 +1126,8 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
 
         fn branchMap(
             representations: *RepresentationSet,
-            comptime semantic_graph: anytype,
-            source: *const Analysis.FusionSelection(capacity.max_nodes),
+            semantic_graph: anytype,
+            source: *const Analysis.FusionSelection(Memory.bound(capacity, "max_nodes")),
             source_region: usize,
         ) void {
             const existing = representations.*;
@@ -1196,8 +1144,8 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
 
         fn branchRemap(
             representations: *RepresentationSet,
-            comptime semantic_graph: anytype,
-            source: *const Analysis.RemapSelection(capacity.max_nodes),
+            semantic_graph: anytype,
+            source: *const Analysis.RemapSelection(Memory.bound(capacity, "max_nodes")),
             source_region: usize,
         ) void {
             const existing = representations.*;
@@ -1214,7 +1162,7 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
 
         fn claimFusionRegion(
             candidate: *Representation,
-            source: *const Analysis.FusionSelection(capacity.max_nodes),
+            source: *const Analysis.FusionSelection(Memory.bound(capacity, "max_nodes")),
             source_region: Analysis.FusionRegionRef,
         ) bool {
             const nodes = fusionMembers(source, source_region) orelse return false;
@@ -1290,7 +1238,7 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
 
         fn claimRemapRegion(
             candidate: *Representation,
-            source: *const Analysis.RemapSelection(capacity.max_nodes),
+            source: *const Analysis.RemapSelection(Memory.bound(capacity, "max_nodes")),
             source_region: usize,
         ) bool {
             const group = source.groups[source_region] orelse return false;
@@ -1313,14 +1261,14 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
             return true;
         }
 
-        fn fusionMembers(selection: *const Analysis.FusionSelection(capacity.max_nodes), region: Analysis.FusionRegionRef) ?Set(capacity.max_nodes) {
+        fn fusionMembers(selection: *const Analysis.FusionSelection(Memory.bound(capacity, "max_nodes")), region: Analysis.FusionRegionRef) ?Set(Memory.bound(capacity, "max_nodes")) {
             return switch (region) {
                 .map => |id| (selection.map_storage[id] orelse return null).nodes,
                 .reduction => |id| (selection.reduction_storage[id] orelse return null).members,
             };
         }
 
-        fn hasReductionRegion(selection: *const Analysis.FusionSelection(capacity.max_nodes), region_id: usize) bool {
+        fn hasReductionRegion(selection: *const Analysis.FusionSelection(Memory.bound(capacity, "max_nodes")), region_id: usize) bool {
             const group = selection.reduction_storage[region_id] orelse return false;
             var members = group.members.iterator();
             return members.next() != null;
@@ -1331,7 +1279,7 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
             var right = rhs;
             while (left != null and right != null) {
                 if (left == right) return true;
-                if (!std.meta.eql(left.?.value, right.?.value)) return false;
+                if (!Structural.equal(left.?.value, right.?.value)) return false;
                 left = left.?.previous;
                 right = right.?.previous;
             }
@@ -1353,15 +1301,15 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
             const left = materialize(lhs);
             const right = materialize(rhs);
             for (left.fusion_regions.node_region, right.fusion_regions.node_region) |a, b| {
-                if (!std.meta.eql(a, b)) return false;
+                if (!Structural.equal(a, b)) return false;
             }
             for (left.layout_regions.results, right.layout_regions.results) |a, b| {
-                if (!std.meta.eql(a, b)) return false;
+                if (!Structural.equal(a, b)) return false;
             }
             for (left.remap_regions.node_region, right.remap_regions.node_region) |a, b| {
                 if (a != b) return false;
             }
-            return std.mem.eql(?Contraction.Plan.Strategy, &left.contraction_strategies, &right.contraction_strategies);
+            return std.mem.eql(?Contraction.Plan.Strategy, left.contraction_strategies[0..], right.contraction_strategies[0..]);
         }
 
         fn policyClass(candidate: *const Representation) u16 {
@@ -1380,9 +1328,9 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
             const left = materialize(lhs);
             const right = materialize(rhs);
             for (left.layout_regions.results, right.layout_regions.results) |a, b| {
-                if (!std.meta.eql(a, b)) return false;
+                if (!Structural.equal(a, b)) return false;
             }
-            return std.mem.eql(?Contraction.Plan.Strategy, &left.contraction_strategies, &right.contraction_strategies);
+            return std.mem.eql(?Contraction.Plan.Strategy, left.contraction_strategies[0..], right.contraction_strategies[0..]);
         }
 
         fn locallyBetter(lhs: *const Representation, rhs: *const Representation) bool {
@@ -1402,25 +1350,29 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
         }
 
         fn complete(
-            comptime SourcePlan: type,
-            comptime OutputPlan: type,
-            comptime executable: Program,
-            comptime invariant: InvariantCost,
-            comptime persistent_memory_bytes: usize,
-            comptime origin: Origin,
-            comptime fusion_regime: ?Analysis.FusionRegime,
-            comptime layout_regime: ?Analysis.LayoutRegime,
-            comptime remap_regime: ?Analysis.RemapRegime,
-            comptime schedule: Scheduling.Kind,
+            SourcePlan: anytype,
+            OutputPlan: Output.Snapshot,
+            executable: Program,
+            invariant: InvariantCost,
+            persistent_memory_bytes: usize,
+            origin: Origin,
+            fusion_regime: ?Analysis.FusionRegime,
+            layout_regime: ?Analysis.LayoutRegime,
+            remap_regime: ?Analysis.RemapRegime,
+            schedule: Scheduling.Kind,
             comptime diagnostics: Diagnostics.Options,
         ) CandidateType {
             const Trace = Diagnostics.Trace(diagnostics);
+            if (origin == .planned) Trace.begin(.planned_lifetimes);
             Trace.begin(.candidate_lifetimes);
             const lifetimes = LifetimeAnalysis().analyze(executable);
             Trace.end(.candidate_lifetimes, .{ .tensors = lifetimes.tensor_lifetimes.len });
+            if (origin == .planned) Trace.end(.planned_lifetimes, .{ .tensors = lifetimes.tensor_lifetimes.len });
+            if (origin == .planned) Trace.begin(.planned_storage);
             Trace.begin(.candidate_storage);
-            const MemoryPlan = Storage.MemoryPlan(capacity, executable, lifetimes, SourcePlan, OutputPlan);
-            Trace.end(.candidate_storage, .{ .bytes = MemoryPlan.byte_count });
+            const memory_snapshot = Storage.plan(capacity, executable, lifetimes, SourcePlan, OutputPlan);
+            Trace.end(.candidate_storage, .{ .bytes = memory_snapshot.byte_count });
+            if (origin == .planned) Trace.end(.planned_storage, .{ .bytes = memory_snapshot.byte_count });
             Trace.begin(.candidate_cost);
             const transfer_work = memoryTransferWork(invariant.memory_traffic);
 
@@ -1428,9 +1380,9 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
 
             return .{
                 .executable = executable,
-                .lifetimes = &lifetimes.tensor_lifetimes,
-                .storage = MemoryPlan.snapshot,
-                .outputs = .{ .binding = OutputPlan.output_binding, .root_output_indices = &OutputPlan.root_output_indices },
+                .lifetimes = Memory.copy(Lifetime, lifetimes.tensor_lifetimes[0..executable.tensor_ct]),
+                .storage = memory_snapshot,
+                .outputs = OutputPlan,
                 .origin = origin,
                 .fusion_regime = fusion_regime,
                 .layout_regime = layout_regime,
@@ -1443,15 +1395,15 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
                     .register_pressure_work = invariant.register_pressure_work,
                     .transfer_work = transfer_work,
                     .memory_traffic = invariant.memory_traffic,
-                    .peak_memory_bytes = MemoryPlan.byte_count,
+                    .peak_memory_bytes = memory_snapshot.byte_count,
                     .persistent_memory_bytes = persistent_memory_bytes,
-                    .scratch_memory_bytes = MemoryPlan.byte_count - persistent_memory_bytes,
+                    .scratch_memory_bytes = memory_snapshot.byte_count - persistent_memory_bytes,
                     .code_size_units = invariant.code_size_units,
                 },
             };
         }
 
-        fn estimateInvariant(comptime program: Program) InvariantCost {
+        fn estimateInvariant(program: Program) InvariantCost {
             var result: InvariantCost = .{ .code_size_units = program.node_ct };
             for (0..program.node_ct) |node_id| {
                 const node = program.nodes[node_id].?;
@@ -1495,11 +1447,11 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
             return result;
         }
 
-        fn directAccessWork(comptime program: Program, comptime node: Program.Invocation) u128 {
+        fn directAccessWork(program: Program, node: Program.Invocation) u128 {
             if (node.output_count == 0) return 0;
             const output = program.tensors[program.output_refs[node.output_start].?].?;
             const width = if (directElementwiseVectorizes(program, node, output))
-                (std.simd.suggestVectorLength(output.dtype.Scalar()) orelse 1)
+                ((output.dtype).vectorLength() orelse 1)
             else
                 1;
             const steps = vectorSteps(output.shape.elementCount(), width);
@@ -1512,7 +1464,7 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
             return work;
         }
 
-        fn mapAccessWork(comptime program: Program, comptime node: Program.Invocation, comptime plan: Execution.MapPlan, comptime summary: ?Analysis.Cost.ExpressionSummary) u128 {
+        fn mapAccessWork(program: Program, node: Program.Invocation, plan: Execution.MapPlan, summary: ?Analysis.Cost.ExpressionSummary) u128 {
             return switch (plan.strategy) {
                 .traversal => |traversal| blk: {
                     const shape = plan.region.domain.shape;
@@ -1553,7 +1505,7 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
             };
         }
 
-        fn reductionAccessWork(comptime program: Program, comptime node: Program.Invocation, comptime plan: Execution.ReductionPlan) u128 {
+        fn reductionAccessWork(program: Program, node: Program.Invocation, plan: Execution.ReductionPlan) u128 {
             const shape = plan.region.domain.shape;
             const axis = plan.traversal_plan.vector_axis orelse if (plan.traversal_plan.reduction_axis_order.len != 0)
                 plan.traversal_plan.reduction_axis_order[plan.traversal_plan.reduction_axis_order.len - 1]
@@ -1572,14 +1524,15 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
             return work;
         }
 
-        fn contractionAccessWork(comptime program: Program, comptime node: Program.Invocation, comptime strategy: Execution.ContractionPlan.Strategy) u128 {
+        fn contractionAccessWork(program: Program, node: Program.Invocation, strategy: Execution.ContractionPlan.Strategy) u128 {
+            if (comptime capacity != null and capacity.?.max_rank < 2) return 0;
             const lhs = program.tensors[program.input_refs[node.input_start].?].?;
             const rhs = program.tensors[program.input_refs[node.input_start + 1].?].?;
             const output = program.tensors[program.output_refs[node.output_start].?].?;
             const m: u128 = lhs.shape.at(0);
             const k: u128 = lhs.shape.at(1);
             const n: u128 = rhs.shape.at(1);
-            const width = std.simd.suggestVectorLength(lhs.dtype.Scalar()) orelse 1;
+            const width = (lhs.dtype).vectorLength() orelse 1;
             return switch (strategy) {
                 .output_columns => blk: {
                     const columns = vectorSteps(rhs.shape.at(1), width);
@@ -1601,7 +1554,7 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
             };
         }
 
-        fn broadcastStrideForAxis(comptime input: Program.TensorInfo, comptime shape: []const usize, comptime axis: usize) isize {
+        fn broadcastStrideForAxis(input: Program.TensorInfo, shape: []const usize, axis: usize) isize {
             if (input.shape.rank == 0) return 0;
             if (input.shape.rank > shape.len) return input.layout.strides[input.shape.rank - 1];
             if (shape.len == 0 or axis < shape.len - input.shape.rank) return 0;
@@ -1610,11 +1563,11 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
             return input.layout.strides[input_axis];
         }
 
-        fn strideFactor(comptime stride: isize) u128 {
+        fn strideFactor(stride: isize) u128 {
             return if (stride == 0 or stride == 1) 1 else 3;
         }
 
-        fn registerPressureForNode(comptime program: Program, comptime node: Program.Invocation, comptime compute: Execution.ExecutableCompute, comptime summary: ?Analysis.Cost.ExpressionSummary) u128 {
+        fn registerPressureForNode(program: Program, node: Program.Invocation, compute: Execution.ExecutableCompute, summary: ?Analysis.Cost.ExpressionSummary) u128 {
             var work: u128 = 0;
             const kernel = switch (compute) {
                 .direct => return 0,
@@ -1673,11 +1626,11 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
             return work;
         }
 
-        fn tensorBytes(comptime info: Program.TensorInfo) u128 {
+        fn tensorBytes(info: Program.TensorInfo) u128 {
             return @as(u128, info.shape.elementCount()) * info.dtype.byteSize();
         }
 
-        fn invocationArithmetic(comptime program: Program, comptime node: Program.Invocation, comptime compute: Execution.ExecutableCompute, comptime summary: ?Analysis.Cost.ExpressionSummary) u128 {
+        fn invocationArithmetic(program: Program, node: Program.Invocation, compute: Execution.ExecutableCompute, summary: ?Analysis.Cost.ExpressionSummary) u128 {
             return switch (compute) {
                 .direct => |semantic| directWork(program, node, semantic),
                 .kernel => |kernel| switch (kernel) {
@@ -1689,9 +1642,9 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
         }
 
         fn directWork(
-            comptime program: Program,
-            comptime node: Program.Invocation,
-            comptime semantic: @import("../operations/semantic.zig").Op.Compute,
+            program: Program,
+            node: Program.Invocation,
+            semantic: @import("../operations/semantic.zig").Op.Compute,
         ) u128 {
             if (Elementwise.fromCompute(semantic)) |operation| {
                 const elements = outputElements(program, node, 0);
@@ -1710,10 +1663,10 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
         }
 
         fn mapWork(
-            comptime program: Program,
-            comptime node: Program.Invocation,
-            comptime plan: Execution.MapPlan,
-            comptime summary: ?Analysis.Cost.ExpressionSummary,
+            program: Program,
+            node: Program.Invocation,
+            plan: Execution.MapPlan,
+            summary: ?Analysis.Cost.ExpressionSummary,
         ) u128 {
             return switch (plan.strategy) {
                 .traversal => |traversal| switch (plan.region.body) {
@@ -1770,7 +1723,7 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
             };
         }
 
-        fn reductionWork(comptime plan: Execution.ReductionPlan) u128 {
+        fn reductionWork(plan: Execution.ReductionPlan) u128 {
             var operation_count = expressionWork(plan.region.expressions);
             for (plan.region.accumulators) |accumulator| {
                 operation_count += 1;
@@ -1788,9 +1741,9 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
         }
 
         fn contractionWork(
-            comptime program: Program,
-            comptime node: Program.Invocation,
-            comptime strategy: Execution.ContractionPlan.Strategy,
+            program: Program,
+            node: Program.Invocation,
+            strategy: Execution.ContractionPlan.Strategy,
         ) u128 {
             const lhs = program.tensors[program.input_refs[node.input_start].?].?;
             const rhs = program.tensors[program.input_refs[node.input_start + 1].?].?;
@@ -1801,10 +1754,10 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
         }
 
         fn vectorizedElementwiseWork(
-            comptime program: Program,
-            comptime node: Program.Invocation,
-            comptime operation: Elementwise.Operation,
-            comptime elements: usize,
+            program: Program,
+            node: Program.Invocation,
+            operation: Elementwise.Operation,
+            elements: u128,
         ) u128 {
             const output_id = program.output_refs[node.output_start].?;
             const output = program.tensors[output_id].?;
@@ -1812,14 +1765,14 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
                 const indexing = @as(u128, elements) * @max(output.shape.rank, 1) * (node.input_count + 1);
                 return indexing + @as(u128, elements) * Analysis.Cost.operationWork(operation);
             }
-            const width = std.simd.suggestVectorLength(output.dtype.Scalar()) orelse 1;
+            const width = (output.dtype).vectorLength() orelse 1;
             return vectorSteps(elements, width) * Analysis.Cost.operationWork(operation);
         }
 
         fn directReductionWork(
-            comptime program: Program,
-            comptime node: Program.Invocation,
-            comptime axes: u64,
+            program: Program,
+            node: Program.Invocation,
+            axes: u64,
         ) u128 {
             const input = program.tensors[program.input_refs[node.input_start].?].?;
             if (@popCount(axes) == 1) {
@@ -1827,14 +1780,14 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
                 if (input.layout.strides[axis] == 1) {
                     const extent = input.shape.at(axis);
                     const outer = input.shape.elementCount() / extent;
-                    const width = std.simd.suggestVectorLength(input.dtype.Scalar()) orelse 1;
+                    const width = (input.dtype).vectorLength() orelse 1;
                     return outer * vectorSteps(extent, width);
                 }
             }
             return input.shape.elementCount() * @max(input.shape.rank, 1);
         }
 
-        fn domainSteps(comptime shape: []const usize, comptime vector_axis: ?u8, comptime vector_width: usize) u128 {
+        fn domainSteps(shape: []const usize, vector_axis: ?u8, vector_width: usize) u128 {
             const elements = product(shape);
             const axis = vector_axis orelse return elements;
             const extent = shape[axis];
@@ -1842,11 +1795,11 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
         }
 
         fn expressionSegmentSteps(
-            comptime program: Program,
-            comptime node: Program.Invocation,
-            comptime summary: Analysis.Cost.ExpressionSummary,
-            comptime segment: Execution.MapPlan.SegmentedPlan.Segment,
-            comptime vector_width: usize,
+            program: Program,
+            node: Program.Invocation,
+            summary: Analysis.Cost.ExpressionSummary,
+            segment: Execution.MapPlan.SegmentedPlan.Segment,
+            vector_width: usize,
         ) u128 {
             const elements = segment.elementCount();
             if (!expressionSegmentVectorizes(program, node, summary, segment, vector_width)) return elements;
@@ -1855,11 +1808,11 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
         }
 
         fn expressionSegmentVectorizes(
-            comptime program: Program,
-            comptime node: Program.Invocation,
-            comptime summary: Analysis.Cost.ExpressionSummary,
-            comptime segment: Execution.MapPlan.SegmentedPlan.Segment,
-            comptime vector_width: usize,
+            program: Program,
+            node: Program.Invocation,
+            summary: Analysis.Cost.ExpressionSummary,
+            segment: Execution.MapPlan.SegmentedPlan.Segment,
+            vector_width: usize,
         ) bool {
             if (vector_width <= 1 or segment.rank == 0 or segment.expression_rank == 0) return false;
             const inner_axis = segment.rank - 1;
@@ -1896,32 +1849,32 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
             return true;
         }
 
-        fn expressionWork(comptime expression: anytype) u128 {
+        fn expressionWork(expression: anytype) u128 {
             var work: u128 = 0;
             for (expression.instructions) |instruction| work += Analysis.Cost.operationWork(instruction.operation);
             return @max(work, 1);
         }
 
-        fn memoryTransferWork(comptime traffic: MemoryTraffic) u128 {
+        fn memoryTransferWork(traffic: MemoryTraffic) u128 {
             const vector_bytes = (std.simd.suggestVectorLength(f32) orelse 1) * @sizeOf(f32);
             return transferUnits(traffic.bytes_read, vector_bytes) +
                 transferUnits(traffic.bytes_written, vector_bytes);
         }
 
-        fn transferUnits(comptime bytes: u128, comptime vector_bytes: usize) u128 {
+        fn transferUnits(bytes: u128, vector_bytes: usize) u128 {
             return bytes / vector_bytes + @intFromBool(bytes % vector_bytes != 0);
         }
 
-        fn vectorSteps(comptime elements: usize, comptime vector_width: usize) u128 {
+        fn vectorSteps(elements: u128, vector_width: usize) u128 {
             if (vector_width <= 1) return elements;
             return elements / vector_width + elements % vector_width;
         }
 
-        fn transferWork(comptime elements: usize, comptime vector_width: usize) u128 {
+        fn transferWork(elements: usize, vector_width: usize) u128 {
             return vectorSteps(elements, @max(vector_width, 1));
         }
 
-        fn directCopyWork(comptime program: Program, comptime node: Program.Invocation) u128 {
+        fn directCopyWork(program: Program, node: Program.Invocation) u128 {
             const input = program.tensors[program.input_refs[node.input_start].?].?;
             const output = program.tensors[program.output_refs[node.output_start].?].?;
             if (isRowMajorContiguous(input) and isRowMajorContiguous(output)) {
@@ -1930,7 +1883,7 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
             return @as(u128, output.shape.elementCount()) * @max(output.shape.rank, 1);
         }
 
-        fn directConcatWork(comptime program: Program, comptime node: Program.Invocation) u128 {
+        fn directConcatWork(program: Program, node: Program.Invocation) u128 {
             const output = program.tensors[program.output_refs[node.output_start].?].?;
             var all_contiguous = isRowMajorContiguous(output);
             for (0..node.input_count) |input_index| {
@@ -1950,15 +1903,15 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
             return work;
         }
 
-        fn segmentIsContiguous(comptime segment: Execution.MapPlan.SegmentedPlan.Segment) bool {
+        fn segmentIsContiguous(segment: Execution.MapPlan.SegmentedPlan.Segment) bool {
             return stridesAreContiguous(segment.source_strides, segment.extents, segment.rank) and
                 stridesAreContiguous(segment.destination_strides, segment.extents, segment.rank);
         }
 
         fn stridesAreContiguous(
-            comptime strides: [Execution.MapPlan.SegmentedPlan.max_rank]isize,
-            comptime extents: [Execution.MapPlan.SegmentedPlan.max_rank]usize,
-            comptime rank: usize,
+            strides: [Execution.MapPlan.SegmentedPlan.max_rank]isize,
+            extents: [Execution.MapPlan.SegmentedPlan.max_rank]usize,
+            rank: usize,
         ) bool {
             var expected: isize = 1;
             var axis = rank;
@@ -1970,15 +1923,15 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
             return true;
         }
 
-        fn outputVectorWidth(comptime program: Program, comptime node: Program.Invocation) usize {
+        fn outputVectorWidth(program: Program, node: Program.Invocation) usize {
             const output = program.tensors[program.output_refs[node.output_start].?].?;
-            return std.simd.suggestVectorLength(output.dtype.Scalar()) orelse 1;
+            return (output.dtype).vectorLength() orelse 1;
         }
 
         fn directElementwiseVectorizes(
-            comptime program: Program,
-            comptime node: Program.Invocation,
-            comptime output: Program.TensorInfo,
+            program: Program,
+            node: Program.Invocation,
+            output: Program.TensorInfo,
         ) bool {
             if (!isDensePositive(output)) return false;
 
@@ -2003,19 +1956,19 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
                     isTrailingVectorBroadcast(lhs, output));
         }
 
-        fn sameShape(comptime lhs: Program.TensorInfo, comptime rhs: Program.TensorInfo) bool {
+        fn sameShape(lhs: Program.TensorInfo, rhs: Program.TensorInfo) bool {
             return lhs.shape.rank == rhs.shape.rank and
                 std.mem.eql(usize, lhs.shape.dims[0..lhs.shape.rank], rhs.shape.dims[0..rhs.shape.rank]);
         }
 
-        fn sameStrides(comptime lhs: Program.TensorInfo, comptime rhs: Program.TensorInfo) bool {
+        fn sameStrides(lhs: Program.TensorInfo, rhs: Program.TensorInfo) bool {
             return lhs.shape.rank == rhs.shape.rank and
                 std.mem.eql(isize, lhs.layout.strides[0..lhs.shape.rank], rhs.layout.strides[0..rhs.shape.rank]);
         }
 
         fn isTrailingVectorBroadcast(
-            comptime input: Program.TensorInfo,
-            comptime output: Program.TensorInfo,
+            input: Program.TensorInfo,
+            output: Program.TensorInfo,
         ) bool {
             if (input.shape.rank > 2) return false;
             const first_stride = broadcastStride(input, output, 0);
@@ -2024,9 +1977,9 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
         }
 
         fn broadcastStride(
-            comptime input: Program.TensorInfo,
-            comptime output: Program.TensorInfo,
-            comptime output_axis: usize,
+            input: Program.TensorInfo,
+            output: Program.TensorInfo,
+            output_axis: usize,
         ) isize {
             const leading = output.shape.rank - input.shape.rank;
             if (output_axis < leading) return 0;
@@ -2035,7 +1988,7 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
             return input.layout.strides[input_axis];
         }
 
-        fn isRowMajorContiguous(comptime info: Program.TensorInfo) bool {
+        fn isRowMajorContiguous(info: Program.TensorInfo) bool {
             var expected: isize = 1;
             var axis = info.shape.rank;
             while (axis > 0) {
@@ -2046,9 +1999,9 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
             return true;
         }
 
-        fn isDensePositive(comptime info: Program.TensorInfo) bool {
+        fn isDensePositive(info: Program.TensorInfo) bool {
             if (info.layout.offset != 0) return false;
-            var consumed: [capacity.max_rank]bool = @splat(false);
+            var consumed: Memory.Array(bool, Memory.rank(capacity)) = Memory.array(bool, Memory.rank(capacity), Memory.sizes().max_rank, false);
             var expected: isize = 1;
             var remaining = info.shape.rank;
             while (remaining > 0) : (remaining -= 1) {
@@ -2067,22 +2020,22 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
             return true;
         }
 
-        fn inputElements(comptime program: Program, comptime node: Program.Invocation, comptime index: usize) u128 {
+        fn inputElements(program: Program, node: Program.Invocation, index: usize) u128 {
             return program.tensors[program.input_refs[node.input_start + index].?].?.shape.elementCount();
         }
 
-        fn outputElements(comptime program: Program, comptime node: Program.Invocation, comptime index: usize) u128 {
+        fn outputElements(program: Program, node: Program.Invocation, index: usize) u128 {
             return program.tensors[program.output_refs[node.output_start + index].?].?.shape.elementCount();
         }
 
-        fn product(comptime dimensions: []const usize) u128 {
+        fn product(dimensions: []const usize) u128 {
             var result: u128 = 1;
             for (dimensions) |dimension| result *= dimension;
             return result;
         }
 
-        fn persistentBytes(comptime program: Program, comptime SourcePlan: type, comptime OutputPlan: type) usize {
-            var output_roots: [program.tensor_ct]bool = @splat(false);
+        fn persistentBytes(program: Program, SourcePlan: anytype, OutputPlan: Output.Snapshot) usize {
+            var output_roots: Memory.Array(bool, if (capacity) |c| c.max_tensors else null) = Memory.array(bool, if (capacity) |c| c.max_tensors else null, Memory.sizes().max_tensors, false);
             for (program.outputs[0..program.output_ct]) |output_id| {
                 output_roots[program.tensors[output_id.?].?.storage_tensor] = true;
             }
@@ -2090,7 +2043,7 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
             for (0..program.tensor_ct) |tensor_id| {
                 if (!program.materialized[tensor_id]) continue;
                 const info = program.tensors[tensor_id].?;
-                if (info.storage_tensor != tensor_id or !SourcePlan.isOwned(info) or OutputPlan.isBoundRoot(tensor_id)) continue;
+                if (info.storage_tensor != tensor_id or !SourcePlan.isOwned(info) or (OutputPlan.root_output_indices[tensor_id] != null)) continue;
                 if (info.origin != .node or output_roots[tensor_id]) {
                     bytes += info.shape.elementCount() * info.dtype.byteSize();
                 }
@@ -2098,7 +2051,7 @@ pub fn ExecutableSearch(comptime capacity: Graph.Capacity) type {
             return bytes;
         }
 
-        fn codeSizeForNode(comptime compute: Execution.ExecutableCompute) usize {
+        fn codeSizeForNode(compute: Execution.ExecutableCompute) usize {
             var units: usize = 0;
             switch (compute) {
                 .direct => units += 1,
@@ -2148,11 +2101,11 @@ test "program representations compose independent regions and reject overlaps" {
         .max_rank = 1,
     };
 
-    const fusion_candidates: Analysis.FusionCandidates(capacity.max_nodes) = comptime blk: {
-        var candidates: Analysis.FusionCandidates(capacity.max_nodes) = .{};
-        candidates.values[0] = .{ .regime = .unfused, .regions = .{} };
+    const fusion_candidates: Analysis.FusionCandidates(Memory.bound(capacity, "max_nodes")) = blk: {
+        var candidates: Analysis.FusionCandidates(Memory.bound(capacity, "max_nodes")) = Memory.init(Analysis.FusionCandidates(Memory.bound(capacity, "max_nodes")));
+        candidates.values[0] = .{ .regime = .unfused, .regions = .workspace(.{}) };
 
-        var regions: Analysis.FusionSelection(capacity.max_nodes) = .{};
+        var regions: Analysis.FusionSelection(Memory.bound(capacity, "max_nodes")) = Memory.init(Analysis.FusionSelection(Memory.bound(capacity, "max_nodes")));
         regions.map_storage[0] = &.{ .root_node = 0, .nodes = Set(3).init(&.{0}), .node_count = 1 };
         regions.map_storage[1] = &.{ .root_node = 1, .nodes = Set(3).init(&.{1}), .node_count = 1 };
         regions.node_region[0] = .{ .map = 0 };
@@ -2163,11 +2116,11 @@ test "program representations compose independent regions and reject overlaps" {
         break :blk candidates;
     };
 
-    const remap_candidates: Analysis.RemapCandidates(capacity.max_nodes) = comptime blk: {
-        var candidates: Analysis.RemapCandidates(capacity.max_nodes) = .{};
-        candidates.values[0] = .{ .regime = .direct, .regions = .{} };
+    const remap_candidates: Analysis.RemapCandidates(Memory.bound(capacity, "max_nodes")) = blk: {
+        var candidates: Analysis.RemapCandidates(Memory.bound(capacity, "max_nodes")) = Memory.init(Analysis.RemapCandidates(Memory.bound(capacity, "max_nodes")));
+        candidates.values[0] = .{ .regime = .direct, .regions = .workspace(.{}) };
 
-        var regions: Analysis.RemapSelection(capacity.max_nodes) = .{};
+        var regions: Analysis.RemapSelection(Memory.bound(capacity, "max_nodes")) = Memory.init(Analysis.RemapSelection(Memory.bound(capacity, "max_nodes")));
         regions.groups[0] = &.{ .root_node = 0, .nodes = Set(3).init(&.{0}), .node_count = 1 };
         regions.node_region[0] = 0;
         regions.region_count = 1;
@@ -2179,9 +2132,9 @@ test "program representations compose independent regions and reject overlaps" {
     const representations = ExecutableSearch(capacity).composeRepresentations(
         Graph.Graph(capacity, @import("../operations/semantic.zig").Op).init(),
         fusion_candidates,
-        comptime blk: {
-            var candidates: Analysis.LayoutCandidates(capacity) = .{};
-            candidates.values[0] = .{ .regime = .canonical, .regions = .{} };
+        blk: {
+            var candidates: Analysis.LayoutCandidates(capacity) = Memory.init(Analysis.LayoutCandidates(capacity));
+            candidates.values[0] = .{ .regime = .canonical, .regions = .workspace(.{}) };
             candidates.count = 1;
             break :blk candidates;
         },
@@ -2217,10 +2170,10 @@ test "program representations compose independent layout regions" {
     };
     const shape = Tensor.Shape(2).init(&.{ 4, 4 });
     const packed_layout = Tensor.Layout(2).firstAxisContiguous(shape);
-    const layout_candidates: Analysis.LayoutCandidates(capacity) = comptime blk: {
-        var candidates: Analysis.LayoutCandidates(capacity) = .{};
-        candidates.values[0] = .{ .regime = .canonical, .regions = .{} };
-        var regions: Analysis.LayoutSelection(capacity) = .{};
+    const layout_candidates: Analysis.LayoutCandidates(capacity) = blk: {
+        var candidates: Analysis.LayoutCandidates(capacity) = Memory.init(Analysis.LayoutCandidates(capacity));
+        candidates.values[0] = .{ .regime = .canonical, .regions = .workspace(.{}) };
+        var regions: Analysis.LayoutSelection(capacity) = Memory.init(Analysis.LayoutSelection(capacity));
         regions.results[0] = .{ .tensor = 0, .layout = packed_layout };
         regions.results[1] = .{ .tensor = 1, .layout = packed_layout };
         regions.tensor_region[0] = 0;
@@ -2232,15 +2185,15 @@ test "program representations compose independent layout regions" {
         candidates.count = 2;
         break :blk candidates;
     };
-    const fusion_candidates: Analysis.FusionCandidates(capacity.max_nodes) = comptime blk: {
-        var candidates: Analysis.FusionCandidates(capacity.max_nodes) = .{};
-        candidates.values[0] = .{ .regime = .unfused, .regions = .{} };
+    const fusion_candidates: Analysis.FusionCandidates(Memory.bound(capacity, "max_nodes")) = blk: {
+        var candidates: Analysis.FusionCandidates(Memory.bound(capacity, "max_nodes")) = Memory.init(Analysis.FusionCandidates(Memory.bound(capacity, "max_nodes")));
+        candidates.values[0] = .{ .regime = .unfused, .regions = .workspace(.{}) };
         candidates.count = 1;
         break :blk candidates;
     };
-    const remap_candidates: Analysis.RemapCandidates(capacity.max_nodes) = comptime blk: {
-        var candidates: Analysis.RemapCandidates(capacity.max_nodes) = .{};
-        candidates.values[0] = .{ .regime = .direct, .regions = .{} };
+    const remap_candidates: Analysis.RemapCandidates(Memory.bound(capacity, "max_nodes")) = blk: {
+        var candidates: Analysis.RemapCandidates(Memory.bound(capacity, "max_nodes")) = Memory.init(Analysis.RemapCandidates(Memory.bound(capacity, "max_nodes")));
+        candidates.values[0] = .{ .regime = .direct, .regions = .workspace(.{}) };
         candidates.count = 1;
         break :blk candidates;
     };

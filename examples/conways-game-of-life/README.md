@@ -8,6 +8,10 @@ the model input before each step.
 zig build run -Doptimize=ReleaseFast
 ```
 
+The build compiles the graph before the application and imports its executable
+ZGIR. `zig build model` runs graph compilation alone; unchanged graph steps use
+Zig's build cache. See [Zig builds](../../docs/compiler.md#zig-builds).
+
 Controls:
 
 - `Space`: pause or resume

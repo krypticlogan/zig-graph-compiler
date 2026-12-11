@@ -1,6 +1,6 @@
 const std = @import("std");
 const Plan = @import("../../execution/execution.zig");
-const Program = @import("../../compiler/optimization/fusion/expression.zig").Program;
+const Program = @import("../../ir/expression.zig").Program;
 const evaluation = @import("evaluation.zig");
 
 /// Execute a statically validated segmented map. Segment geometry carries

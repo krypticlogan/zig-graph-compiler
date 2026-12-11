@@ -2,7 +2,7 @@ const ShiftBoundary = @import("semantic.zig").Op.Compute.ShiftAttrs.Boundary;
 
 /// Map an output coordinate to its source coordinate for a shift.
 /// A null result selects the constant-fill input.
-pub fn shifted(coordinate: usize, extent: usize, comptime offset: isize, comptime boundary: ShiftBoundary) ?usize {
+pub fn shifted(coordinate: usize, extent: usize, offset: isize, boundary: ShiftBoundary) ?usize {
     return switch (boundary) {
         .wrap => blk: {
             const displacement = positiveRemainder(offset, extent);
@@ -63,15 +63,40 @@ pub fn Runs(comptime extent: usize) type {
     };
 }
 
-pub fn runs(comptime extent: usize, comptime offset: isize, comptime boundary: ShiftBoundary) Runs(extent) {
+pub fn runs(comptime extent: usize, offset: isize, boundary: ShiftBoundary) Runs(extent) {
     var result: Runs(extent) = .{};
+    result.count = fillRuns(&result.values, extent, offset, boundary);
+    return result;
+}
+
+pub fn nativeRuns(extent: usize, offset: isize, boundary: ShiftBoundary) []const Run {
+    const values = @import("../compiler/memory.zig").alloc(Run, extent);
+    const count = fillRuns(values, extent, offset, boundary);
+    return values[0..count];
+}
+
+pub fn runsSlice(extent: usize, offset: isize, boundary: ShiftBoundary) []const Run {
+    if (@inComptime()) {
+        const result = runs(extent, offset, boundary);
+        return @import("../compiler/memory.zig").copy(Run, result.values[0..result.count]);
+    }
+    return nativeRuns(extent, offset, boundary);
+}
+
+pub fn runCount(extent: usize, offset: isize, boundary: ShiftBoundary) usize {
+    if (@inComptime()) return runs(extent, offset, boundary).count;
+    return nativeRuns(extent, offset, boundary).len;
+}
+
+fn fillRuns(values: []Run, extent: usize, offset: isize, boundary: ShiftBoundary) usize {
+    var result: struct { values: []Run, count: usize } = .{ .values = values, .count = 0 };
     if (boundary == .constant) {
         if (offset >= 0) {
             const displacement: usize = @intCast(offset);
             if (displacement >= extent) {
                 result.values[0] = .{ .output_start = 0, .length = extent, .source_start = null, .source_step = 0 };
                 result.count = 1;
-                return result;
+                return result.count;
             }
             if (displacement != 0) {
                 result.values[result.count] = .{ .output_start = 0, .length = displacement, .source_start = null, .source_step = 0 };
@@ -79,14 +104,14 @@ pub fn runs(comptime extent: usize, comptime offset: isize, comptime boundary: S
             }
             result.values[result.count] = .{ .output_start = displacement, .length = extent - displacement, .source_start = 0, .source_step = 1 };
             result.count += 1;
-            return result;
+            return result.count;
         }
 
         const displacement: usize = @intCast(@abs(offset));
         if (displacement >= extent) {
             result.values[0] = .{ .output_start = 0, .length = extent, .source_start = null, .source_step = 0 };
             result.count = 1;
-            return result;
+            return result.count;
         }
         result.values[0] = .{ .output_start = 0, .length = extent - displacement, .source_start = displacement, .source_step = 1 };
         result.count = 1;
@@ -94,7 +119,7 @@ pub fn runs(comptime extent: usize, comptime offset: isize, comptime boundary: S
             result.values[1] = .{ .output_start = extent - displacement, .length = displacement, .source_start = null, .source_step = 0 };
             result.count = 2;
         }
-        return result;
+        return result.count;
     }
 
     var coordinate: usize = 0;
@@ -126,13 +151,13 @@ pub fn runs(comptime extent: usize, comptime offset: isize, comptime boundary: S
         result.count += 1;
         coordinate += length;
     }
-    return result;
+    return result.count;
 }
 
-fn positiveRemainder(comptime offset: isize, extent: usize) usize {
+fn positiveRemainder(offset: isize, extent: usize) usize {
     return @intCast(positiveRemainderWide(offset, extent));
 }
 
-fn positiveRemainderWide(comptime offset: isize, period: u128) u128 {
+fn positiveRemainderWide(offset: isize, period: u128) u128 {
     return @intCast(@mod(@as(i128, offset), @as(i128, @intCast(period))));
 }

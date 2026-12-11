@@ -1,4 +1,5 @@
 //! Shared sparse dependency traversal for semantic graphs and physical programs.
+const Memory = @import("memory.zig");
 const Graph = @import("../core/graph.zig");
 
 pub const Consumer = struct { node: usize, input_index: usize };
@@ -11,23 +12,34 @@ pub fn outputTensor(graph: anytype, node: anytype, index: usize) usize {
     return if (@hasField(@TypeOf(node), "result")) node.result else graph.output_refs[node.output_start + index].?;
 }
 
-pub fn Dependencies(comptime capacity: Graph.Capacity) type {
+pub fn Dependencies(comptime capacity: ?Graph.Capacity) type {
     return struct {
+        pub fn workspace(value: @This()) @This() {
+            var result = value;
+            result.consumer_offsets = Memory.array(usize, if (capacity) |c| c.max_tensors + 1 else null, Memory.sizes().max_tensors + 1, 0);
+            result.consumers = Memory.array(Consumer, if (capacity) |c| c.max_input_refs else null, Memory.sizes().max_input_refs, undefined);
+            result.incoming = Memory.array(usize, if (capacity) |c| c.max_nodes else null, Memory.sizes().max_nodes, 0);
+            result.topological_order = Memory.array(usize, if (capacity) |c| c.max_nodes else null, Memory.sizes().max_nodes, 0);
+            result.topological_rank = Memory.array(usize, if (capacity) |c| c.max_nodes else null, Memory.sizes().max_nodes, 0);
+            return result;
+        }
         const Self = @This();
-        consumer_offsets: [capacity.max_tensors + 1]usize = @splat(0),
-        consumers: [capacity.max_input_refs]Consumer = undefined,
-        incoming: [capacity.max_nodes]usize = @splat(0),
+        consumer_offsets: Memory.Array(usize, if (capacity) |c| c.max_tensors + 1 else null) = if (capacity != null) @splat(0) else &.{},
+        consumers: Memory.Array(Consumer, if (capacity) |c| c.max_input_refs else null) = if (capacity != null) @splat(undefined) else &.{},
+        incoming: Memory.Array(usize, if (capacity) |c| c.max_nodes else null) = if (capacity != null) @splat(0) else &.{},
         edge_count: usize = 0,
-        topological_order: [capacity.max_nodes]usize = @splat(0),
-        topological_rank: [capacity.max_nodes]usize = @splat(0),
+        topological_order: Memory.Array(usize, if (capacity) |c| c.max_nodes else null) = if (capacity != null) @splat(0) else &.{},
+        topological_rank: Memory.Array(usize, if (capacity) |c| c.max_nodes else null) = if (capacity != null) @splat(0) else &.{},
         node_count: usize = 0,
 
         pub fn consumersOf(self: *const Self, tensor_id: usize) []const Consumer {
             return self.consumers[self.consumer_offsets[tensor_id]..self.consumer_offsets[tensor_id + 1]];
         }
 
-        pub fn build(comptime graph: anytype) Self {
-            var result: Self = .{};
+        pub fn build(graph: anytype) Self {
+            const size_scope = if (capacity == null) Memory.SizeScope.enter(graph.sizes()) else {};
+            defer if (capacity == null) size_scope.leave();
+            var result: Self = Memory.init(Self);
             var already_ordered = true;
             for (graph.nodes[0..graph.node_ct], 0..) |entry, node_id| {
                 const node = entry.?;
@@ -42,7 +54,7 @@ pub fn Dependencies(comptime capacity: Graph.Capacity) type {
                 }
             }
             for (0..graph.tensor_ct) |id| result.consumer_offsets[id + 1] += result.consumer_offsets[id];
-            var cursors = result.consumer_offsets;
+            var cursors = if (capacity == null) Memory.mutableCopy(usize, result.consumer_offsets) else result.consumer_offsets;
             for (graph.nodes[0..graph.node_ct], 0..) |entry, node_id| {
                 const node = entry.?;
                 for (0..node.input_count) |index| {
@@ -64,8 +76,8 @@ pub fn Dependencies(comptime capacity: Graph.Capacity) type {
                 return result;
             }
 
-            var incoming = result.incoming;
-            var ready: [capacity.max_nodes]usize = undefined;
+            var incoming = if (capacity == null) Memory.mutableCopy(usize, result.incoming) else result.incoming;
+            var ready: Memory.Array(usize, if (capacity) |c| c.max_nodes else null) = Memory.array(usize, if (capacity) |c| c.max_nodes else null, Memory.sizes().max_nodes, undefined);
             var head: usize = 0;
             var tail: usize = 0;
             for (0..graph.node_ct) |id| {
@@ -90,15 +102,15 @@ pub fn Dependencies(comptime capacity: Graph.Capacity) type {
                     }
                 }
             }
-            if (result.node_count != graph.node_ct) @compileError("graph contains a dependency cycle");
+            if (result.node_count != graph.node_ct) Memory.fail("graph contains a dependency cycle");
             return result;
         }
 
-        pub fn dependsOn(self: *const Self, comptime graph: anytype, node_id: usize, predecessor_id: usize) bool {
+        pub fn dependsOn(self: *const Self, graph: anytype, node_id: usize, predecessor_id: usize) bool {
             if (node_id == predecessor_id) return true;
             if (self.topological_rank[node_id] <= self.topological_rank[predecessor_id]) return false;
-            var visited: [capacity.max_nodes]bool = @splat(false);
-            var pending: [capacity.max_nodes]usize = undefined;
+            var visited: Memory.Array(bool, if (capacity) |c| c.max_nodes else null) = Memory.array(bool, if (capacity) |c| c.max_nodes else null, Memory.sizes().max_nodes, false);
+            var pending: Memory.Array(usize, if (capacity) |c| c.max_nodes else null) = Memory.array(usize, if (capacity) |c| c.max_nodes else null, Memory.sizes().max_nodes, undefined);
             pending[0] = predecessor_id;
             visited[predecessor_id] = true;
             var count: usize = 1;

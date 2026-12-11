@@ -1,14 +1,15 @@
+const Memory = @import("../memory.zig");
 const Elementwise = @import("../../operations/elementwise.zig");
 const Reduction = @import("../../operations/reduction.zig");
 const Graph = @import("../../core/graph.zig");
 const Traversal = @import("../traversal.zig");
 const Coordinates = @import("coordinates.zig");
 
-pub fn SemanticAnalysis(comptime capacity: Graph.Capacity) type {
+pub fn SemanticAnalysis(comptime capacity: ?Graph.Capacity) type {
     return struct {
-        pub fn analyze(comptime Validated: type) Facts(capacity) {
+        pub fn analyze(Validated: anytype) Facts(capacity) {
             const graph = Validated.graph;
-            var result: Facts(capacity) = .{};
+            var result: Facts(capacity) = Memory.init(Facts(capacity));
             result.coordinates = Coordinates.Analysis(capacity).analyze(graph);
             result.dependencies = DependencyGraph(capacity).build(graph);
             for (0..graph.tensor_ct) |id| {
@@ -41,17 +42,28 @@ pub fn SemanticAnalysis(comptime capacity: Graph.Capacity) type {
 pub const Consumer = Traversal.Consumer;
 pub const DependencyGraph = Traversal.Dependencies;
 
-pub fn Facts(comptime capacity: Graph.Capacity) type {
+pub fn Facts(comptime capacity: ?Graph.Capacity) type {
     return struct {
+        pub fn workspace(value: @This()) @This() {
+            var result = value;
+            result.tensor_bytes = Memory.array(u128, if (capacity) |c| c.max_tensors else null, Memory.sizes().max_tensors, 0);
+            result.storage_root = Memory.array(usize, if (capacity) |c| c.max_tensors else null, Memory.sizes().max_tensors, 0);
+            result.fusion_anchor = Memory.array(usize, if (capacity) |c| c.max_tensors else null, Memory.sizes().max_tensors, 0);
+            result.pointwise = Memory.array(?Elementwise.Operation, if (capacity) |c| c.max_nodes else null, Memory.sizes().max_nodes, null);
+            result.reductions = Memory.array(?Reduction.Descriptor, if (capacity) |c| c.max_nodes else null, Memory.sizes().max_nodes, null);
+            result.use_counts = Memory.array(usize, if (capacity) |c| c.max_tensors else null, Memory.sizes().max_tensors, 0);
+            result.is_output = Memory.array(bool, if (capacity) |c| c.max_tensors else null, Memory.sizes().max_tensors, false);
+            return result;
+        }
         // Valid only for this immutable semantic graph. Physical uses,
         // layouts and schedule-dependent lifetimes must be analyzed separately.
-        tensor_bytes: [capacity.max_tensors]u128 = @splat(0),
-        storage_root: [capacity.max_tensors]usize = @splat(0),
-        fusion_anchor: [capacity.max_tensors]usize = @splat(0),
-        pointwise: [capacity.max_nodes]?Elementwise.Operation = @splat(null),
-        reductions: [capacity.max_nodes]?Reduction.Descriptor = @splat(null),
-        use_counts: [capacity.max_tensors]usize = @splat(0),
-        is_output: [capacity.max_tensors]bool = @splat(false),
+        tensor_bytes: Memory.Array(u128, if (capacity) |c| c.max_tensors else null) = if (capacity != null) @splat(0) else &.{},
+        storage_root: Memory.Array(usize, if (capacity) |c| c.max_tensors else null) = if (capacity != null) @splat(0) else &.{},
+        fusion_anchor: Memory.Array(usize, if (capacity) |c| c.max_tensors else null) = if (capacity != null) @splat(0) else &.{},
+        pointwise: Memory.Array(?Elementwise.Operation, if (capacity) |c| c.max_nodes else null) = if (capacity != null) @splat(null) else &.{},
+        reductions: Memory.Array(?Reduction.Descriptor, if (capacity) |c| c.max_nodes else null) = if (capacity != null) @splat(null) else &.{},
+        use_counts: Memory.Array(usize, if (capacity) |c| c.max_tensors else null) = if (capacity != null) @splat(0) else &.{},
+        is_output: Memory.Array(bool, if (capacity) |c| c.max_tensors else null) = if (capacity != null) @splat(false) else &.{},
         dependencies: DependencyGraph(capacity) = .{},
         coordinates: Coordinates.Facts(capacity) = .{},
     };

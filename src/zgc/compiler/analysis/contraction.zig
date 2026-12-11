@@ -1,3 +1,4 @@
+const Memory = @import("../memory.zig");
 const std = @import("std");
 const Graph = @import("../../core/graph.zig");
 const Semantic = @import("../../operations/semantic.zig");
@@ -12,7 +13,7 @@ pub fn estimateWork(lhs: anytype, rhs: anytype, strategy: Contraction.Plan.Strat
     const m = lhs.shape.at(0);
     const k = lhs.shape.at(1);
     const n = rhs.shape.at(1);
-    const width = std.simd.suggestVectorLength(lhs.dtype.Scalar()) orelse 1;
+    const width = lhs.dtype.vectorLength() orelse 1;
     const column_broadcasts = if (width > 1) n / width else 0;
     const row_broadcasts = if (width > 1) m / width else 0;
     return switch (strategy) {
@@ -33,9 +34,14 @@ fn vectorSteps(elements: usize, width: usize) u128 {
     return elements / width + elements % width;
 }
 
-pub fn Candidates(comptime capacity: Graph.Capacity) type {
+pub fn Candidates(comptime capacity: ?Graph.Capacity) type {
     return struct {
-        values: [capacity.max_nodes * 4]?Policy = @splat(null),
+        pub fn workspace(value: @This()) @This() {
+            var result = value;
+            result.values = Memory.array(?Policy, if (capacity) |c| c.max_nodes * 4 else null, Memory.sizes().max_nodes * 4, null);
+            return result;
+        }
+        values: Memory.Array(?Policy, if (capacity) |c| c.max_nodes * 4 else null) = if (capacity != null) @splat(null) else &.{},
         count: usize = 0,
 
         fn add(self: *@This(), policy: Policy) void {
@@ -48,10 +54,10 @@ pub fn Candidates(comptime capacity: Graph.Capacity) type {
 /// Advertise contraction traversals independently of the chosen graph layout.
 /// Search checks each policy against the composed physical layout before it
 /// asks lowering to build the executable.
-pub fn Analysis(comptime capacity: Graph.Capacity) type {
+pub fn Analysis(comptime capacity: ?Graph.Capacity) type {
     return struct {
-        pub fn analyze(comptime graph: Graph.Graph(capacity, Semantic.Op)) Candidates(capacity) {
-            var candidates: Candidates(capacity) = .{};
+        pub fn analyze(graph: Graph.Graph(capacity, Semantic.Op)) Candidates(capacity) {
+            var candidates: Candidates(capacity) = Memory.init(Candidates(capacity));
             for (0..graph.node_ct) |node_id| {
                 const node = graph.nodes[node_id].?;
                 if (node.op != .compute or node.op.compute != .matmul) continue;

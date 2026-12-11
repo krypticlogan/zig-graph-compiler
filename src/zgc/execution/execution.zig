@@ -49,9 +49,9 @@ pub const Op = union(enum) {
     }
 };
 
-pub const MapPlan = @import("../compiler/planning/map.zig").Plan;
-pub const ReductionPlan = @import("../compiler/planning/reduction.zig").Plan;
-pub const ContractionPlan = @import("../compiler/planning/contraction.zig").Plan;
+pub const MapPlan = @import("../ir/kernel.zig").Map;
+pub const ReductionPlan = @import("../ir/kernel.zig").Reduction;
+pub const ContractionPlan = @import("../ir/kernel.zig").Contraction;
 
 /// Data-only physical plan selected after fusion and layout planning.
 pub const KernelPlan = union(enum) {

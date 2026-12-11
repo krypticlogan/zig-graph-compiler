@@ -1,8 +1,8 @@
 .{
     .name = .zgc,
-    .version = "0.1.0",
-    .minimum_zig_version = "0.17.0",
+    .version = "0.2.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{},
     .fingerprint = 0x5820f916c3bb1bf2,
-    .paths = .{ "bindings", "build.zig", "build.zig.zon", "src" },
+    .paths = .{ "LICENSE", "bindings", "build.zig", "build.zig.zon", "src" },
 }

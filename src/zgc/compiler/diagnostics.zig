@@ -31,8 +31,16 @@ pub const Stage = enum {
     search_layout,
     search_validation,
     search_lowering,
+    lowering_sink_selection,
+    lowering_invocations,
+    lowering_finish,
+    planned_validation,
+    planned_outputs,
     representation_cost,
     search_scheduling,
+    planned_lifetimes,
+    planned_storage,
+    search_representation,
     candidate_validation,
     candidate_lifetimes,
     candidate_outputs,
@@ -62,8 +70,16 @@ pub const Stage = enum {
             .search_layout,
             .search_validation,
             .search_lowering,
+            .lowering_sink_selection,
+            .lowering_invocations,
+            .lowering_finish,
+            .planned_validation,
+            .planned_outputs,
             .representation_cost,
             .search_scheduling,
+            .planned_lifetimes,
+            .planned_storage,
+            .search_representation,
             .candidate_validation,
             .candidate_lifetimes,
             .candidate_outputs,
@@ -81,6 +97,8 @@ pub const Options = struct {
     detailed: bool = false,
     /// Intentionally fail immediately after this stage, before later work.
     stop_after: ?Stage = null,
+    /// One-based occurrence for repeated stage checkpoints.
+    stop_after_occurrence: usize = 1,
 };
 
 pub fn Trace(comptime options: Options) type {
@@ -91,12 +109,18 @@ pub fn Trace(comptime options: Options) type {
         }
 
         pub fn begin(comptime stage: Stage) void {
-            if (enabled(stage)) @compileLog("zgc.compile", @tagName(stage), "begin");
+            if (comptime enabled(stage)) @compileLog("zgc.compile", @tagName(stage), "begin");
         }
 
-        pub fn end(comptime stage: Stage, comptime summary: anytype) void {
-            if (enabled(stage)) @compileLog("zgc.compile", @tagName(stage), "done", summary);
-            if (options.stop_after == stage) @compileError("ZGC diagnostic stop after " ++ @tagName(stage));
+        pub fn end(comptime stage: Stage, summary: anytype) void {
+            if (comptime enabled(stage)) @compileLog("zgc.compile", @tagName(stage), "done", summary);
+            if (comptime options.stop_after == stage) @compileError("ZGC diagnostic stop after " ++ @tagName(stage));
+        }
+
+        pub fn endAt(comptime stage: Stage, occurrence: usize, summary: anytype) void {
+            if (comptime enabled(stage)) @compileLog("zgc.compile", @tagName(stage), "done", summary);
+            if (comptime options.stop_after == stage) if (options.stop_after_occurrence == occurrence)
+                @compileError("ZGC diagnostic stop after " ++ @tagName(stage));
         }
     };
 }

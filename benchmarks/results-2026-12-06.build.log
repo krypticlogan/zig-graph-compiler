@@ -1,0 +1,14 @@
+Build Summary: 8/8 steps succeeded
+check-workloads success
++- compile exe zgc-benchmark-check-contraction fast native success 20s MaxRSS:203M
+|  +- options success
++- compile exe zgc-benchmark-check-reduction fast native success 20s MaxRSS:222M
+|  +- options (reused)
++- compile exe zgc-benchmark-check-fusion fast native success 20s MaxRSS:219M
+|  +- options (reused)
++- compile exe zgc-benchmark-check-dense fast native success 20s MaxRSS:245M
+|  +- options (reused)
++- compile exe zgc-benchmark-check-lbm fast native success 29s MaxRSS:245M
+|  +- options (reused)
++- compile exe zgc-benchmark-check-conway fast native success 18s MaxRSS:223M
+   +- options (reused)

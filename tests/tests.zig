@@ -19,4 +19,9 @@ test {
     _ = @import("serialized_frontend.zig");
     _ = @import("numerical_validation.zig");
     _ = @import("bound_outputs.zig");
+    _ = @import("executable_zgir.zig");
+    _ = @import("native_optimizer.zig");
+    _ = @import("dynamic_optimizer.zig");
+    _ = @import("runtime_builder.zig");
+    _ = @import("build_frontends.zig");
 }

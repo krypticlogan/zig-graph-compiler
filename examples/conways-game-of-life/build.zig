@@ -1,4 +1,5 @@
 const std = @import("std");
+const zgc = @import("zgc");
 
 pub fn build(b: *std.Build) !void {
     const target = b.standardTargetOptions(.{});
@@ -9,6 +10,16 @@ pub fn build(b: *std.Build) !void {
         .optimize = optimize,
     });
     const zgc_mod = zgc_dep.module("zgc");
+    var definition = zgc.Builder.init(b.allocator);
+    @import("src/life-graph.zig").Graph(zgc.frontend).define(&definition);
+    const graph = zgc.addGraph(b, zgc_dep, .{
+        .name = "life",
+        .semantic = definition.finish(),
+        .target = target,
+        .optimize = optimize,
+    });
+    const model_step = b.step("model", "Compile the Game of Life graph");
+    model_step.dependOn(&graph.optimize_step.step);
     const raylib_dep = b.dependency("raylib_zig", .{
         .target = target,
         .optimize = optimize,
@@ -31,6 +42,7 @@ pub fn build(b: *std.Build) !void {
         }),
     });
     exe.root_module.addImport("zgc", zgc_mod);
+    exe.root_module.addImport("model_executable", graph.module);
     exe.root_module.linkLibrary(raylib_artifact);
 
     b.installArtifact(exe);

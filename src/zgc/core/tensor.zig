@@ -576,7 +576,9 @@ fn axisSliceOffset(view: anytype, axis: usize, slice_index: usize) usize {
     return storage_index;
 }
 
-pub fn Layout(comptime max_rank: usize) type {
+pub fn Layout(comptime rank_bound: ?usize) type {
+    if (rank_bound == null) return DynamicLayout;
+    const max_rank = rank_bound.?;
     return struct {
         const This = @This();
         offset: usize,
@@ -604,8 +606,9 @@ pub fn Layout(comptime max_rank: usize) type {
         /// layout is useful when the leading axis represents independent work
         /// such as a batch: [M, N] uses strides [1, M].
         pub fn firstAxisContiguous(shape: Shape(max_rank)) This {
+            if (comptime max_rank < 2) @import("../compiler/memory.zig").fail("first-axis-contiguous layout requires rank 2");
             if (shape.rank != 2) {
-                @compileError("first-axis-contiguous layout requires rank 2");
+                @import("../compiler/memory.zig").fail("first-axis-contiguous layout requires rank 2");
             }
             var result: This = .{
                 .offset = 0,
@@ -619,7 +622,9 @@ pub fn Layout(comptime max_rank: usize) type {
 }
 
 /// Owned shape metadata with a graph-configurable maximum rank.
-pub fn Shape(comptime max_rank: usize) type {
+pub fn Shape(comptime rank_bound: ?usize) type {
+    if (rank_bound == null) return DynamicShape;
+    const max_rank = rank_bound.?;
     return struct {
         pub const rank_capacity = max_rank;
         const Self = @This();
@@ -676,7 +681,7 @@ pub const Origin = union(enum) {
 };
 
 /// Tensor metadata specialized for one graph's maximum rank.
-pub fn Info(comptime max_rank: usize) type {
+pub fn Info(comptime max_rank: ?usize) type {
     return struct {
         dtype: Dtype,
         shape: Shape(max_rank),
@@ -690,3 +695,67 @@ pub fn Info(comptime max_rank: usize) type {
 }
 
 pub const Ref = struct { id: Id };
+
+const DynamicShape = struct {
+    rank: usize,
+    dims: []usize,
+    pub fn init(extents: []const usize) @This() {
+        const dims = @import("../compiler/memory.zig").alloc(usize, @max(extents.len, @import("../compiler/memory.zig").sizes().max_rank));
+        @memset(dims, 0);
+        @memcpy(dims[0..extents.len], extents);
+        return .{ .rank = extents.len, .dims = dims };
+    }
+    pub fn slice(self: *const @This()) []const usize {
+        return self.dims[0..self.rank];
+    }
+    pub fn at(self: @This(), axis: usize) usize {
+        return self.dims[axis];
+    }
+    pub fn elementCount(self: *const @This()) usize {
+        var n: usize = 1;
+        for (self.slice()) |d| n *= d;
+        return n;
+    }
+};
+const DynamicLayout = struct {
+    offset: usize,
+    strides: []isize,
+    pub fn contiguous(shape: DynamicShape) @This() {
+        const strides = @import("../compiler/memory.zig").alloc(isize, shape.dims.len);
+        @memset(strides, 0);
+        var axis = shape.rank;
+        var step: isize = 1;
+        while (axis > 0) {
+            axis -= 1;
+            strides[axis] = step;
+            step *= @intCast(shape.at(axis));
+        }
+        return .{ .offset = 0, .strides = strides };
+    }
+    pub fn firstAxisContiguous(shape: DynamicShape) @This() {
+        var result = contiguous(shape);
+        result.strides[0] = 1;
+        result.strides[1] = @intCast(shape.at(0));
+        return result;
+    }
+};
+pub fn zeroDims(comptime rank_bound: ?usize) @import("../compiler/memory.zig").Array(usize, rank_bound) {
+    return @import("../compiler/memory.zig").array(usize, rank_bound, @import("../compiler/memory.zig").sizes().max_rank, 0);
+}
+pub fn zeroStrides(comptime rank_bound: ?usize) @import("../compiler/memory.zig").Array(isize, rank_bound) {
+    return @import("../compiler/memory.zig").array(isize, rank_bound, @import("../compiler/memory.zig").sizes().max_rank, 0);
+}
+
+pub fn copyShape(value: anytype) @TypeOf(value) {
+    var result = value;
+    if (@typeInfo(@TypeOf(value.dims)) == .pointer)
+        result.dims = @import("../compiler/memory.zig").mutableCopy(usize, value.dims);
+    return result;
+}
+
+pub fn copyLayout(value: anytype) @TypeOf(value) {
+    var result = value;
+    if (@typeInfo(@TypeOf(value.strides)) == .pointer)
+        result.strides = @import("../compiler/memory.zig").mutableCopy(isize, value.strides);
+    return result;
+}

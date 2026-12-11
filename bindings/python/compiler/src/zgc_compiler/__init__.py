@@ -1,6 +1,7 @@
 from .artifact import CompiledArtifact
+from ._version import __version__
 from .compiler import Compiler
-from .config import SUPPORTED_ABI_VERSION, SUPPORTED_ZIG_VERSION, CompilerConfig
+from .config import SUPPORTED_ABI_VERSION, SUPPORTED_ZGC_VERSION, SUPPORTED_ZIG_VERSION, CompilerConfig
 from .errors import (
     CompilationError,
     CompilerError,
@@ -35,6 +36,7 @@ from .frontend import (
 from .toolchain import ZigToolchain, install_zig, resolve_zig, verify_zig
 
 __all__ = [
+    "__version__",
     "CompilationError",
     "CompiledArtifact",
     "Binding",
@@ -50,6 +52,7 @@ __all__ = [
     "OPERATION_NAMES",
     "Redirect",
     "SUPPORTED_ABI_VERSION",
+    "SUPPORTED_ZGC_VERSION",
     "SUPPORTED_ZIG_VERSION",
     "SliceIteration",
     "SourceBinding",

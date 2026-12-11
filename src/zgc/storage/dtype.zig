@@ -67,7 +67,13 @@ pub const Dtype = enum {
         return @splat(dtype.zero());
     }
 
-    pub fn byteSize(comptime dtype: Dtype) usize {
+    pub fn vectorLength(dtype: Dtype) ?usize {
+        return switch (dtype) {
+            inline else => |tag| if (std.simd.suggestVectorLength(tag.Scalar())) |width| @as(usize, width) else null,
+        };
+    }
+
+    pub fn byteSize(dtype: Dtype) usize {
         return switch (dtype) {
             .f32 => @sizeOf(f32),
             .f16 => @sizeOf(f16),
@@ -78,7 +84,7 @@ pub const Dtype = enum {
         };
     }
 
-    pub fn alignment(comptime dtype: Dtype) usize {
+    pub fn alignment(dtype: Dtype) usize {
         return switch (dtype) {
             .f32 => @alignOf(f32),
             .f16 => @alignOf(f16),
@@ -96,7 +102,7 @@ pub const ScalarValue = struct {
     data_type: Dtype,
     bits: u32,
 
-    pub fn init(comptime dtype_value: Dtype, comptime value: anytype) ScalarValue {
+    pub fn init(comptime dtype_value: Dtype, value: anytype) ScalarValue {
         return switch (dtype_value) {
             .f32 => .{ .data_type = .f32, .bits = @bitCast(@as(f32, value)) },
             .f16 => .{ .data_type = .f16, .bits = @as(u16, @bitCast(@as(f16, value))) },

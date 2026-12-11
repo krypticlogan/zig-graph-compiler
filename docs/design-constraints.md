@@ -1,19 +1,22 @@
 # Design constraints
 
-ZGC specializes a model from compile-time graph metadata while keeping runtime
-data ownership explicit. The following constraints define model construction
+ZGC compiles semantic ZGIR into a fixed executable while keeping source and output
+ownership explicit. The following constraints define model construction
 and execution.
 
-## Compile-time model structure
+## Graph structure and specialization
 
-- Architecture, tensor ranks, shapes, dtypes, layouts, and operation order are
-  known at compile time.
+- Frontends construct semantic ZGIR with logical shapes, dtypes, sources, and
+  operations. Graph construction and compiler analysis run with ordinary values.
+- Layouts, kernel choices, storage, and invocation order are fixed in executable
+  ZGIR before Zig backend specialization.
 - Tensor dimensions are positive; zero-length dimensions are rejected during
   definition.
-- Definition bounds limit front-end construction. The counting pass derives the
-  exact capacities used by graph lowering and memory planning.
-- Shape and operation compatibility errors are reported during compilation when
-  their inputs are statically known.
+- Frontend and compiler collections grow as required. Initial workspaces derive
+  from the completed semantic graph; later workspaces use the optimized graph
+  and selected executable.
+- Shape and operation compatibility are checked during graph construction and
+  compilation, before execution.
 - Semantic validation checks the constructed graph before optimization and
   analysis. Semantic analysis derives use, output, consumer-edge, and
   topological-order facts. Fusion, layout, and remap analysis only advertise
@@ -21,22 +24,22 @@ and execution.
 - Executable search composes compatible analysis regions with early ownership
   checks, retains an unfused generic reference candidate, and keeps a bounded
   Pareto frontier of scheduled executable alternatives.
-- Raw and semantic graphs, the active executable, the reference candidate,
-  and executable-candidate selection metadata remain available for inspection. The
-  selected candidate supplies the executable used for model generation.
+- Executable ZGIR retains one selected program and its storage/interface metadata.
+  Semantic analysis facts and the candidate frontier belong to the compiler;
+  they are not required by the backend or runtime.
 - The generated model type contains a fixed executable program and memory plan;
   execution does not interpret or allocate graph nodes.
 
 ## Source ownership
 
-Every graph source has one storage policy. `definition.executableWith` accepts
-options containing typed `.source` and `.binding` overrides:
+Every graph source has one storage policy. Configure typed source/binding
+entries before finishing construction:
 
 ```zig
-const Executable = definition.executableWith(.{ .sources = &.{
+builder.configureSources(Sources, &.{
     .{ .source = .input, .binding = zgc.memory.Source.bound },
     .{ .source = .weights, .binding = zgc.memory.Source.embed(weights_bytes) },
-} });
+});
 ```
 
 - Owned sources receive an aligned region in model memory and are populated
@@ -55,7 +58,7 @@ in the model's mutable memory plan.
 
 ## Output ownership
 
-`definition.executableWith(.{ .outputs = zgc.memory.Output.bound })` binds all
+`.bind_outputs = true` in `addGraph`, or CLI `--bind-outputs`, binds all
 outputs as one policy. Each output is written directly to caller-owned mutable
 storage supplied through `Runtime.bindOutput(index, values)` before `run()`.
 The physical layout is available through `Runtime.outputLayout(index)`. The
@@ -97,7 +100,7 @@ with `copy` or `contiguous` before declaring them as outputs.
 - Every candidate is finalized through lifetime and memory planning before its
   structured runtime, memory, code-size, scratch, and conversion costs are
   compared. Dominated candidates are removed from a bounded Pareto frontier.
-- Kernel plans are inert compile-time data. `ExecutableCompute` owns dispatch
+- Kernel plans are selected by the compiler and become constant backend inputs. `ExecutableCompute` owns dispatch
   to map, reduction, and contraction kernel families.
 - Executable invocations contain flattened input and output references and may
   represent multiple stores. Sibling reduction fusion uses this representation
@@ -116,7 +119,7 @@ with `copy` or `contiguous` before declaring them as outputs.
   is an overlapping read-only alias with appended window axes and no separate
   allocation for individual windows.
 - Shifts materialize one shape-preserving output. Axis offsets and boundary mode
-  are compile-time attributes; constant fill may be a runtime scalar input.
+  are fixed per artifact; constant fill may be a runtime scalar input.
 - Comparisons produce boolean tensors. Logical operations and selection
   conditions require boolean tensors; numeric values have no implicit
   truthiness conversion.
@@ -127,8 +130,9 @@ with `copy` or `contiguous` before declaring them as outputs.
 
 ## Memory
 
-- A model instance owns one inline, aligned mutable byte array.
-- The compile-time memory plan assigns regions to owned source and result
+- A model instance contains one inline, aligned mutable byte array. Large instances
+  should use caller-owned heap or static storage rather than the thread stack.
+- The compiler-selected memory plan assigns regions to owned source and result
   tensors; aliases do not receive separate regions.
 - Model-owned sources and graph outputs retain persistent regions.
 - Intermediate regions may overlap when their validated half-open lifetimes do

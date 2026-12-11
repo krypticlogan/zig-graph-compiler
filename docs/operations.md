@@ -1,7 +1,8 @@
 # Operation semantics
 
-All model shapes, axes, dtypes, and operation attributes are compile-time
-values. Inputs are read-only and compute operations write a distinct output.
+Model shapes, axes, dtypes, and operation attributes are ordinary values during
+graph construction and compilation. They are fixed constants when Zig specializes
+the selected executable. Inputs are read-only and compute operations write a distinct output.
 View operations alias an existing storage root and execute no runtime kernel.
 
 Tensor dimensions must be positive. Operations preserve their input dtype
@@ -20,7 +21,7 @@ can expose accepted fields and scalar types:
 | `slice`                     | `SliceOptions`                                                                           |
 | `pad`                       | `PadOptions`                                                                             |
 | `windows`                   | `WindowOptions`                                                                          |
-| `executableWith`            | `ExecutableOptions`, including `.sources: []const SourceOverride` and executable selection preferences |
+| `configureSources` | Source enum type and typed source/binding overrides, applied before `finish()` |
 
 Options may use inferred struct literals because the method signature supplies
 their concrete type. For example, a single-axis reduction is
@@ -87,11 +88,11 @@ can materialize transposed, sliced, or broadcast views.
 
 `pad(tensor, fill, options)` materializes constant padding around every input
 axis. `fill` must be a rank-zero tensor with the input dtype. `before` and
-`after` provide one compile-time width per input axis, and the result uses
+`after` provide one fixed width per input axis, and the result uses
 logical row-major storage.
 
 `shift(tensor, offsets, boundary)` translates values along every axis while
-preserving shape and dtype. `offsets` contains one compile-time signed value per
+preserving shape and dtype. `offsets` contains one fixed signed value per
 axis; a positive offset moves an input value toward a higher output coordinate.
 Out-of-bounds source coordinates use one of four boundary modes: `wrap` (periodic),
 `edge` (repeat the nearest edge value), `reflect` (mirror without repeating the
@@ -132,6 +133,35 @@ axis traversal are fixed in the generated kernel.
 `softmax` accepts a floating-point tensor and one axis. It preserves shape and
 uses a numerically stable shifted exponential calculation.
 
+### Selection and conditional reductions
+
+`where(condition, value, fill)` selects a value at every position. A reduction
+over its result includes the fill values. With values `[4, 8]`, condition
+`[true, false]`, and a zero fill, the resulting tensor is `[4, 0]`. Its mean
+is `2` and its minimum is `0`. Fusion and executable selection preserve these
+semantics.
+
+To reduce only the positions where a condition is true, choose the fill value
+and empty-selection behavior explicitly. A conditional sum uses a zero fill.
+A conditional minimum uses positive infinity for floats or the largest value
+of the integer dtype. A conditional maximum uses negative infinity or the
+smallest integer value. If no position is selected, those extrema return the
+fill value.
+
+For a conditional mean, compute the sum and the count over the same axes.
+Broadcast the boolean condition to the input shape before building the count
+if the mask is smaller than the input. This example assumes `mask` already
+has the shape of the `f32` tensor `values` and returns zero for an
+empty selection.
+
+```zig
+const zero = builder.scalar(.f32, 0);
+const one = builder.scalar(.f32, 1);
+const sum = builder.sum(builder.where(mask, values, zero), options);
+const count = builder.sum(builder.where(mask, one, zero), options);
+const conditional_mean = builder.div(sum, builder.maximum(count, one));
+```
+
 ## Concatenation
 
 `concat` accepts one or more tensors with matching ranks and dtypes. All
@@ -158,10 +188,10 @@ Structural operations alias their source storage:
   be logically contiguous.
 - `squeeze` removes a selected extent-one axis.
 - `unsqueeze` inserts an extent-one axis at the selected position.
-- `slice` selects a non-empty range with compile-time positive bounds and
+- `slice` selects a non-empty range with fixed positive bounds and
   step, producing an offset strided alias.
 - `broadcastTo` introduces leading or singleton expansion axes with zero
   strides.
 
-Negative axes are accepted by definition-builder methods and normalized before
+Negative axes are accepted by builder methods and normalized before
 graph validation. Structural views receive no independent memory-plan region.

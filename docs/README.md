@@ -14,10 +14,11 @@ Run `zig build docs` to generate the Zig API reference at
   reduction, concatenation, and structural-view contracts.
 - [Executable inspection](inspection.md) — inspect compiled libraries or render
   model representations to a writer.
-- [Compilation diagnostics](compile-diagnostics.md) — comptime stage logs,
-  checkpoints, and compiler time/memory probes.
+- [Compiler commands](compiler.md) — compilation stages, search limits, and Zig build integration.
+- [Compilation timings](compile-diagnostics.md) — extraction, optimization,
+  emission, and build-cache measurements.
 - [Generated executables](executables.md) — runtime lifecycle, versioned ABI,
-  native artifacts, and WebAssembly modules.
+  libraries, executables, and WebAssembly modules.
 - [Serialized graphs](zgir.md) — `.zgir` syntax, operations, and compilation.
 - [Python compiler package](executables.md#python-compiler) — external Zig
   toolchains, compiled-model caching, and the runtime/compiler boundary.

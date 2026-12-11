@@ -1,28 +1,10 @@
 const std = @import("std");
-const zgc = @import("zgc_internal").api;
+const dimensions = @import("benchmark_dimensions").Reduction;
+const Executable = @import("compiled_model").Executable;
 
-const rows = 256;
-const columns = 256;
+const rows = dimensions.rows;
+const columns = dimensions.columns;
 const element_count = rows * columns;
-
-const Sources = enum(usize) { input };
-const Definition = zgc.DefinitionBuilder;
-
-const definition = blk: {
-    var builder = Definition.init();
-    const builder_sources = builder.sources(Sources);
-    const input = builder_sources.input(.input, .f32, &.{ rows, columns });
-    builder.output(builder.sum(input, .{ .axes = &.{1} }));
-    builder.output(builder.mean(input, .{ .axes = &.{1} }));
-    builder.output(builder.min(input, .{ .axes = &.{1} }));
-    builder.output(builder.max(input, .{ .axes = &.{1} }));
-    break :blk builder.finish();
-};
-
-const Executable = @import("benchmark_selection").executable(definition, &.{.{
-    .source = .input,
-    .binding = zgc.memory.Source.bound,
-}});
 
 pub const ZgcBenchmark = struct {
     const Self = @This();

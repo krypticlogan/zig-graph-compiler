@@ -85,35 +85,29 @@ fn whereReductionExecutable(comptime kind: WhereReductionKind, comptime frontier
     return builder.finish().executableWith(.{ .frontier_index = frontier_index });
 }
 
-test "where lowers into masked and conditional reductions" {
+test "reductions include the values from both where branches" {
     inline for ([_]WhereReductionKind{ .sum, .min, .max, .mean, .conditional }) |kind| {
         const Executable = whereReductionExecutable(kind, null);
         var model = Executable.Runtime.init();
         var condition: [reduction_vector_length]bool = @splat(false);
         var input: [reduction_vector_length]f32 = @splat(-2);
         condition[0] = true;
-        input[0] = 4;
+        input[0] = if (kind == .max) -4 else 4;
         try model.copyInput(.condition, &condition);
         try model.copyInput(.input, &input);
         model.run();
         const expected: f32 = switch (kind) {
             .sum => 4,
-            .min => 4,
-            .max => 4,
-            .mean => 4,
+            .min => 0,
+            .max => 0,
+            .mean => 4.0 / @as(f32, @floatFromInt(reduction_vector_length)),
             .conditional => 4 + @as(f32, @floatFromInt(reduction_vector_length - 1)) * 2,
         };
         try std.testing.expectEqual(expected, model.outputView(0).contiguousSlice().?[0]);
-        if (kind != .conditional) {
-            for (Executable.executable_candidate_frontier.candidates[0..Executable.executable_candidate_frontier.count]) |candidate| {
-                // A forced frontier choice must retain the same masked meaning.
-                try std.testing.expect(candidate.?.origin != .reference);
-            }
-        }
     }
 }
 
-test "forced masked reduction candidates preserve the selected count" {
+test "forcing a different candidate preserves the full mean denominator" {
     const Default = whereReductionExecutable(.mean, null);
     const Forced = whereReductionExecutable(.mean, Default.executable_candidate_frontier.count - 1);
     var model = Forced.Runtime.init();
@@ -124,7 +118,7 @@ test "forced masked reduction candidates preserve the selected count" {
     try model.copyInput(.condition, &condition);
     try model.copyInput(.input, &input);
     model.run();
-    try std.testing.expectEqual(@as(f32, 4), model.outputView(0).contiguousSlice().?[0]);
+    try std.testing.expectEqual(@as(f32, 4.0 / @as(f32, @floatFromInt(reduction_vector_length))), model.outputView(0).contiguousSlice().?[0]);
 }
 
 test "nested where and comparison predicates fold into a reduction" {
@@ -159,13 +153,17 @@ test "nested where and comparison predicates fold into a reduction" {
     try std.testing.expectEqual(@as(f32, 4 + 2 * (reduction_vector_length - 1)), model.outputView(0).contiguousSlice().?[0]);
 }
 
-test "zero true branch reverses a reduction mask and empty mean returns zero" {
+test "a conditional mean uses an explicit selected count" {
     const Executable = comptime model_type: {
         var builder = zgc.DefinitionBuilder.init();
         const sources = builder.sources(WhereReductionSources);
         const condition = sources.input(.condition, .bool, &.{reduction_vector_length});
         const input = sources.input(.input, .f32, &.{reduction_vector_length});
-        builder.output(builder.mean(builder.where(condition, builder.scalar(.f32, 0), input), .{ .axes = &.{0} }));
+        const zero = builder.scalar(.f32, 0);
+        const one = builder.scalar(.f32, 1);
+        const total = builder.sum(builder.where(condition, zero, input), .{});
+        const count = builder.sum(builder.where(condition, zero, one), .{});
+        builder.output(builder.div(total, builder.maximum(count, one)));
         break :model_type builder.finish().executable();
     };
 

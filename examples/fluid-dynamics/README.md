@@ -1,9 +1,8 @@
 # Fluid dynamics
 
-This example runs coupled D2Q9 fluid and D2Q5 passive-smoke lattice Boltzmann
-steps as one ZGC graph and renders the result with Raylib. The application feeds
-both recurrent population fields back into the model each step. The model also
-outputs smoke concentration, density, and both velocity components for rendering.
+The default Raylib viewer runs a D2Q9 lattice Boltzmann simulation in a
+320 × 180 domain. It starts with two vortices and displays speed or density.
+Drag the mouse to stir the fluid.
 
 Run from this directory:
 
@@ -11,15 +10,35 @@ Run from this directory:
 zig build run -Doptimize=ReleaseFast
 ```
 
-The 320 × 180 initial field contains two opposing vortices. Its outer edges are
-closed no-slip walls: populations that reach a wall bounce into their opposite
-D2Q9 direction instead of crossing or wrapping around the domain.
+Use Space to pause or resume, N to advance one step, R to reset, V to switch
+fields, and A to toggle velocity arrows. Use [ and ] to adjust relaxation.
+
+The build compiles `src/lbm-graph.zig` and passes its executable ZGIR to the
+viewer. `zig build model` compiles the graph alone. Use
+`zig build lbm-model -Doptimize=ReleaseFast` for the same graph as a shared
+library in `zig-out/lib`.
+
+## Experimental free surface
+
+The free-surface graph, model, and Raylib viewer live in `src/free-surface/`.
+Run the viewer with:
+
+```sh
+zig build experimental -Doptimize=ReleaseFast
+```
+
+Use `zig build experimental-build -Doptimize=ReleaseFast` to install the
+viewer in `zig-out/bin` for later use.
+
+The 320 × 180 domain contains liquid, interface, gas, and solid cells. The
+initializer fills a stationary container with a free surface and solid perimeter.
 
 - `Space`: pause or resume
 - `N`: advance one step and pause
-- `R`: restore the initial vortices
-- `P`: switch between advected smoke and diagnostic data views
-- `V`: switch between speed and density coloring
+- `R`: reset the container
+- `V`: switch between water and speed views
+- `G`: toggle gravity
+- Up / Down: increase or decrease gravity
 - `A`: show or hide velocity arrows sampled across the field
 - `[` / `]`: decrease or increase the BGK relaxation value, `omega`
 - Left mouse drag: stir fluid in the direction of the drag
@@ -28,14 +47,8 @@ Mouse motion supplies a soft, localized force field to the graph for the next
 solver step. The force is clipped naturally by the closed domain and creates no
 additional solid or barrier cells.
 
-The speed view maps `sqrt(ux² + uy²)` to color. The density view shows deviations
-around the equilibrium density of one. Both fields are read from model outputs;
-rendering does not alter the solver graph.
-
-The smoke view renders the model's concentration output directly. A soft source
-inside the left vortex continuously injects smoke into the D2Q5 state; the model
-advects and diffuses it with the fluid velocity and applies a small decay. This
-replaces the old renderer-owned particle approximation.
+The viewer reads the liquid fill fraction and velocity fields from model
+outputs. Rendering does not alter the solver graph.
 
 `omega` is copied into a model input each step, so changes apply without rebuilding
 the graph. The controls keep it between 0.6 and 1.7. Velocity arrows use the same

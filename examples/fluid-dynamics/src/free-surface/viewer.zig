@@ -1,9 +1,7 @@
-//! Raylib frontend for free_surface_lbm.zig.
-//! Build with your existing Raylib example build, mapping @import("fluid_model")
-//! to the free-surface graph module.
+//! Raylib frontend for the experimental free-surface model.
 const std = @import("std");
 const rl = @import("raylib");
-const fluid = @import("fluid_model");
+const fluid = @import("model.zig");
 
 const cell_size = 3;
 const header_height = 108;
@@ -12,24 +10,31 @@ const screen_width: i32 = fluid.W * cell_size;
 const screen_height: i32 = fluid.H * cell_size + header_height;
 const cell_count = fluid.H * fluid.W;
 const population_count = cell_count * 9;
-const Runtime = fluid.FreeSurfaceStep.Runtime;
+const Runtime = fluid.Executable.Runtime;
 const View = enum { water, speed };
 const background = rl.Color.init(10, 15, 23, 255);
 const water = rl.Color.init(35, 135, 226, 255);
 const wall_color = rl.Color.init(65, 73, 88, 255);
 
-pub fn main() void {
+pub fn main() !void {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    // Generated runtime storage and grid buffers can exceed the main-thread stack.
+    const runtime = try allocator.create(Runtime);
+    runtime.* = .init();
+    const populations = try allocator.create([population_count]f32);
+    const mass = try allocator.create([cell_count]f32);
+    const state = try allocator.create([cell_count]f32);
+    const force_x = try allocator.create([cell_count]f32);
+    const force_y = try allocator.create([cell_count]f32);
+    @memset(force_x, 0);
+    @memset(force_y, 0);
+
     rl.setTraceLogLevel(.err);
     rl.initWindow(screen_width, screen_height, "ZGC free-surface D2Q9");
     defer rl.closeWindow();
     rl.setTargetFPS(60);
-
-    var runtime = Runtime.init();
-    var populations: [population_count]f32 = undefined;
-    var mass: [cell_count]f32 = undefined;
-    var state: [cell_count]f32 = undefined;
-    var force_x: [cell_count]f32 = @splat(0);
-    var force_y: [cell_count]f32 = @splat(0);
 
     var omega: f32 = 1.0;
     var gravity: f32 = 0.0001; // lattice acceleration per step, +Y down
@@ -41,10 +46,9 @@ pub fn main() void {
     var previous_mouse = rl.getMousePosition();
     var was_dragging = false;
 
-    reset(&populations, &mass, &state);
-    // No initial `advance`: render the initial condition as seeded.
-    // The graph's inspection outputs become available after the first step.
-    advance(&runtime, &populations, &mass, &state, &force_x, &force_y, omega);
+    reset(populations, mass, state);
+    // Populate the graph's inspection outputs before drawing the first frame.
+    advance(runtime, populations, mass, state, force_x, force_y, omega);
     step_count += 1;
 
     while (!rl.windowShouldClose()) {
@@ -57,24 +61,22 @@ pub fn main() void {
         if (rl.isKeyPressed(.up)) gravity = @min(gravity * 1.25, 0.001);
         if (rl.isKeyPressed(.down)) gravity = @max(gravity / 1.25, 0.000001);
 
-        updateForces(&force_x, &force_y, &state, &previous_mouse, &was_dragging,
-            if (gravity_enabled) gravity else 0.0);
+        updateForces(force_x, force_y, state, &previous_mouse, &was_dragging, if (gravity_enabled) gravity else 0.0);
 
         if (rl.isKeyPressed(.r)) {
-            reset(&populations, &mass, &state);
+            reset(populations, mass, state);
             previous_mouse = rl.getMousePosition();
             was_dragging = false;
             // Recompute the graph outputs from the fresh state before rendering.
-            updateForces(&force_x, &force_y, &state, &previous_mouse, &was_dragging,
-                if (gravity_enabled) gravity else 0.0);
-            advance(&runtime, &populations, &mass, &state, &force_x, &force_y, omega);
+            updateForces(force_x, force_y, state, &previous_mouse, &was_dragging, if (gravity_enabled) gravity else 0.0);
+            advance(runtime, populations, mass, state, force_x, force_y, omega);
             step_count = 1;
         } else if (rl.isKeyPressed(.n)) {
-            advance(&runtime, &populations, &mass, &state, &force_x, &force_y, omega);
+            advance(runtime, populations, mass, state, force_x, force_y, omega);
             step_count += 1;
             running = false;
         } else if (running) {
-            advance(&runtime, &populations, &mass, &state, &force_x, &force_y, omega);
+            advance(runtime, populations, mass, state, force_x, force_y, omega);
             step_count += 1;
         }
 
@@ -87,8 +89,8 @@ pub fn main() void {
         rl.beginDrawing();
         rl.clearBackground(background);
         drawHeader(running, step_count, view, show_vectors, omega, gravity, gravity_enabled);
-        drawField(view, fill, &state, velocity_x, velocity_y);
-        if (show_vectors) drawVectors(&state, fill, velocity_x, velocity_y);
+        drawField(view, fill, state, velocity_x, velocity_y);
+        if (show_vectors) drawVectors(state, fill, velocity_x, velocity_y);
         rl.endDrawing();
     }
 }
@@ -144,8 +146,7 @@ fn updateForces(
         const grid_dy = (mouse.y - previous_mouse.y) / cell_size;
         const impulse_x = std.math.clamp(grid_dx * 0.0008, -0.004, 0.004);
         const impulse_y = std.math.clamp(grid_dy * 0.0008, -0.004, 0.004);
-        applyLocalizedForce(force_x, force_y, state, mouse.x / cell_size,
-            grid_y / cell_size, impulse_x, impulse_y);
+        applyLocalizedForce(force_x, force_y, state, mouse.x / cell_size, grid_y / cell_size, impulse_x, impulse_y);
     }
     previous_mouse.* = mouse;
     was_dragging.* = dragging and inside;
@@ -162,13 +163,13 @@ fn applyLocalizedForce(
 ) void {
     for (0..fluid.H) |y| {
         for (0..fluid.W) |x| {
-        const index = y * fluid.W + x;
-        if (state[index] != fluid.Cell.liquid and state[index] != fluid.Cell.interface) continue;
-        const dx = @as(f32, @floatFromInt(x)) - center_x;
-        const dy = @as(f32, @floatFromInt(y)) - center_y;
-        const falloff = @exp(-(dx * dx + dy * dy) / 64.0);
-        force_x[index] += impulse_x * falloff;
-        force_y[index] += impulse_y * falloff;
+            const index = y * fluid.W + x;
+            if (state[index] != fluid.Cell.liquid and state[index] != fluid.Cell.interface) continue;
+            const dx = @as(f32, @floatFromInt(x)) - center_x;
+            const dy = @as(f32, @floatFromInt(y)) - center_y;
+            const falloff = @exp(-(dx * dx + dy * dy) / 64.0);
+            force_x[index] += impulse_x * falloff;
+            force_y[index] += impulse_y * falloff;
         }
     }
 }
@@ -179,13 +180,12 @@ fn drawHeader(running: bool, steps: u64, view: View, vectors: bool, omega: f32, 
     rl.drawText("Space: pause  N: step  R: reset  V: water/speed  A: arrows", 16, 65, 16, .light_gray);
     rl.drawText("Drag: stir water  G: gravity  Up/Down: gravity  [ / ]: omega", 16, 88, 16, .light_gray);
     var buffer: [192]u8 = undefined;
-    const status = std.mem.printSentinel(&buffer,
-        "{s}  step {d}  {s}  arrows {s}  omega {d:.2}  gravity {s} ({d:.6})", .{
-            if (running) "running" else "paused", steps,
-            if (view == .water) "water" else "speed",
-            if (vectors) "on" else "off", omega,
-            if (gravity_enabled) "on" else "off", gravity,
-        }, 0) catch unreachable;
+    const status = std.mem.printSentinel(&buffer, "{s}  step {d}  {s}  arrows {s}  omega {d:.2}  gravity {s} ({d:.6})", .{
+        if (running) "running" else "paused",     steps,
+        if (view == .water) "water" else "speed", if (vectors) "on" else "off",
+        omega,                                    if (gravity_enabled) "on" else "off",
+        gravity,
+    }, 0) catch unreachable;
     rl.drawText(status, 16, 39, 15, if (running) .lime else .gold);
 }
 
@@ -227,8 +227,7 @@ fn drawVectors(state: *const [cell_count]f32, fill: []const f32, ux: []const f32
             const length = std.math.clamp(speed * 140.0, 2.0, 17.0);
             const dx = vx / speed * length;
             const dy = vy / speed * length;
-            const center = rl.Vector2.init((@as(f32, @floatFromInt(x)) + 0.5) * size,
-                header + (@as(f32, @floatFromInt(y)) + 0.5) * size);
+            const center = rl.Vector2.init((@as(f32, @floatFromInt(x)) + 0.5) * size, header + (@as(f32, @floatFromInt(y)) + 0.5) * size);
             const tip = rl.Vector2.init(center.x + dx, center.y + dy);
             const side_x = -dy / length * 4.0;
             const side_y = dx / length * 4.0;
@@ -246,8 +245,7 @@ fn speedColor(speed: f32) rl.Color {
     const cold = rl.Color.init(17, 42, 88, 255);
     const middle = rl.Color.init(35, 190, 213, 255);
     const hot = rl.Color.init(255, 224, 97, 255);
-    return if (t < 0.5) lerpColor(cold, middle, t * 2.0)
-        else lerpColor(middle, hot, (t - 0.5) * 2.0);
+    return if (t < 0.5) lerpColor(cold, middle, t * 2.0) else lerpColor(middle, hot, (t - 0.5) * 2.0);
 }
 
 fn lerpColor(a: rl.Color, b: rl.Color, t: f32) rl.Color {
