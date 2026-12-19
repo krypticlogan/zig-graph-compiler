@@ -124,9 +124,9 @@ pub fn materialize(comptime SourceKey: type, comptime executable_plan: @import("
             pub fn run(exe: *Self) void {
                 if (comptime OutputPlan.output_binding == .bound) {
                     inline for (0..graph.output_ct) |output_index| {
-                        if (exe.bound_outputs[output_index] == null) @panic("runtime output has not been bound");
+                        if (exe.bound_outputs[output_index] == null) @trap();
                     }
-                    if (exe.outputBindingsOverlap()) @panic("bound output buffers overlap another active binding");
+                    if (exe.outputBindingsOverlap()) @trap();
                 }
                 @setEvalBranchQuota(10_000 + graph.node_ct * 2_048);
                 inline for (0..graph.node_ct) |node_id| {
@@ -322,7 +322,7 @@ pub fn materialize(comptime SourceKey: type, comptime executable_plan: @import("
 
             fn tensorBytes(runtime: *Self, comptime tensor_id: Tensor.Id) []u8 {
                 if (comptime OutputPlan.outputForRoot(tensor_id)) |output_index| {
-                    return runtime.bound_outputs[output_index] orelse @panic("runtime output has not been bound");
+                    return runtime.bound_outputs[output_index] orelse @trap();
                 }
                 const region = plan.tensor_regions[tensor_id] orelse
                     @compileError("tensor does not have runtime-owned mutable storage");
@@ -336,7 +336,7 @@ pub fn materialize(comptime SourceKey: type, comptime executable_plan: @import("
             ) []align(@alignOf(T)) const u8 {
                 const info = graph.tensors[tensor_id].?;
                 if (comptime OutputPlan.outputForRoot(tensor_id)) |output_index| {
-                    const bytes = runtime.bound_outputs[output_index] orelse @panic("runtime output has not been bound");
+                    const bytes = runtime.bound_outputs[output_index] orelse @trap();
                     return @alignCast(bytes);
                 }
                 return switch (comptime SourcePlan.bindingForTensor(info)) {
@@ -351,7 +351,7 @@ pub fn materialize(comptime SourceKey: type, comptime executable_plan: @import("
                             .node, .literal => unreachable,
                         };
                         const bytes = runtime.bound_sources[source_id] orelse
-                            @panic("runtime input has not been bound");
+                            @trap();
                         break :blk @alignCast(bytes);
                     },
                     .embedded => |embedded| blk: {
