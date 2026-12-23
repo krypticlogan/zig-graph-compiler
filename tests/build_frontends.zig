@@ -3,10 +3,10 @@ const zgc = @import("zgc_internal").public_api;
 
 test "example graph functions produce semantic ZGIR at runtime" {
     inline for (.{
-        @import("life_graph").Graph(zgc),
-        @import("lbm_graph").Graph(zgc),
-        @import("free_surface_graph").Graph(zgc),
-        @import("classifier_graph").Graph(zgc, @import("classifier_params")),
+        @import("life_graph"),
+        @import("lbm_graph"),
+        @import("free_surface_graph"),
+        @import("classifier_graph"),
     }) |Model| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();

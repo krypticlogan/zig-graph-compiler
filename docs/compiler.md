@@ -69,43 +69,45 @@ The total also includes command setup and file handling between stages.
 
 ## Zig builds
 
-Use `Builder` and `addGraph` from the ZGC build package to compile a graph before
-the application:
+Export `define` from a Zig file of your choice, here `src/graph.zig`.
 
 ```zig
 const zgc = @import("zgc");
+
+pub fn define(builder: *zgc.Builder) void {
+    const sources = builder.sources(enum(usize) { input });
+    const input = sources.input(.input, .f32, &.{ 2, 3 });
+    builder.output(builder.relu(input));
+}
+```
+
+In `build.zig`, import `zgc` and register the source inside `build`.
+
+```zig
 const dependency = b.dependency("zgc", .{ .target = target, .optimize = optimize });
-var definition = zgc.Builder.init(b.allocator);
-const sources = definition.sources(enum(usize) { input });
-const input = sources.input(.input, .f32, &.{ 2, 3 });
-definition.output(definition.relu(input));
 const graph = zgc.addGraph(b, dependency, .{
     .name = "model",
-    .semantic = definition.finish(),
+    .source = b.path("src/graph.zig"),
     .target = target,
     .optimize = optimize,
 });
 app.root_module.addImport("model_executable", graph.module);
 ```
 
-The builder uses allocator-backed collections and returns a semantic ZGIR document.
-Its allocator must remain alive until the document has been consumed; the build
-allocator covers this lifetime. Finish construction and source configuration before
-calling `addGraph`.
+The graph module receives the host frontend as `@import("zgc")`. Pass additional
+host modules through `.imports`. The exporter runs during the build and calls
+`define` with an initialized builder. For an existing document, omit `.source`
+and `.imports` and pass `.semantic = builder.finish()`. Keep the builder's
+allocator alive until `addGraph` returns.
 
-Graph functions can live in imported Zig files and accept a builder. When sharing
-typed graph helpers between builds and applications, `zgc.frontend` exposes the
-frontend API to build scripts. `zgc.Expression` supports fluent operations and
-custom expression functions.
-
-Application code uses `@import("model_executable").Executable`, including named
-source keys such as `.input`.
+The name passed to `addImport` determines the application import. Here it is
+`@import("model_executable").Executable`, independent of the graph name `model`.
 
 All frontends produce semantic ZGIR for analysis. Zig produces an in-memory document;
 Python produces the textual `.zgir` encoding. Both enter the same semantic
 validation, analysis, and optimization pipeline.
 
-Graph construction runs inside the build runner. `addGraph` writes semantic ZGIR
+`addGraph` records semantic ZGIR
 as a cached file and invokes the compiler on the build host. The resulting module
 is specialized for `target`. Zig's build cache tracks the semantic contents, compiler arguments,
 and generated outputs.

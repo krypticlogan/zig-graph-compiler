@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.0 (unreleased)
+
+Changes since `v0.2.0`.
+
+### Zig graph construction
+
+- `zgc.addGraph` now accepts a graph file through `.source` and additional module dependencies through `.imports`. The graph runs on the build host and produces semantic ZGIR for the target compiler. Existing callers can still pass a completed document through `.semantic`.
+- All four example graphs now import `zgc` directly and expose `pub fn define(builder: *zgc.Builder) void`. This replaces the generic `Graph(comptime zgc: type)` wrapper and enables ZLS completions for the library, builder, and expressions in graph files.
+- ZLS may still show no completions for `zgc.` in `build.zig` itself.
+
 ## 0.2.0
 
 Changes since `v0.1.0`.

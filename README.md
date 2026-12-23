@@ -37,9 +37,23 @@ Add the package:
 zig fetch --save git+https://github.com/krypticlogan/zgc
 ```
 
-In `build.zig`, construct the graph with ordinary build-time code and pass its
-completed semantic ZGIR to `addGraph`. Larger graphs can live in imported Zig
-files.
+Choose a Zig file for your graph. This example uses `src/graph.zig`.
+Export `define` so ZGC can call it with a builder. The build supplies the
+`zgc` import, so editors can resolve builder and expression types directly.
+
+```zig
+const zgc = @import("zgc");
+
+pub fn define(builder: *zgc.Builder) void {
+    const Sources = enum(usize) { input, weights };
+    const sources = builder.sources(Sources);
+    const input = sources.input(.input, .f32, &.{ 4, 8 });
+    const weights = sources.parameter(.weights, .f32, &.{ 8, 16 });
+    builder.output(builder.relu(builder.matmul(input, weights)));
+}
+```
+
+In `build.zig`, point `.source` at that file. This example builds for the host.
 
 ```zig
 const std = @import("std");
@@ -53,16 +67,9 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
-    var builder = zgc.Builder.init(b.allocator);
-    const Sources = enum(usize) { input, weights };
-    const sources = builder.sources(Sources);
-    const input = sources.input(.input, .f32, &.{ 4, 8 });
-    const weights = sources.parameter(.weights, .f32, &.{ 8, 16 });
-    builder.output(builder.relu(builder.matmul(input, weights)));
-
     const graph = zgc.addGraph(b, dependency, .{
         .name = "model",
-        .semantic = builder.finish(),
+        .source = b.path("src/graph.zig"),
         .target = target,
         .optimize = optimize,
     });
@@ -72,27 +79,20 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "model", .module = graph.module }},
+            .imports = &.{.{ .name = "inference", .module = graph.module }},
         }),
     });
     b.installArtifact(app);
 }
 ```
 
-The builder uses allocator-backed collections. Graph sizes, shapes, axes, and
-operation attributes can be computed while the build runner executes. Its
-allocator must outlive the completed document. Source enum types and the dtype
-argument of typed scalar constructors remain Zig type parameters.
-
-`addGraph` writes semantic ZGIR, invokes the compiler on the build host, and
-provides a module specialized for the application's target. Zig's build cache
-tracks the semantic contents, compiler, options, and outputs.
-
-In `src/main.zig`, use the generated executable:
+The graph name (`model`) and the application’s import name (`inference`) are
+independent. Choose both in the build script. Use the import name in your
+application entry point, here `src/main.zig`.
 
 ```zig
 const std = @import("std");
-const Executable = @import("model").Executable;
+const Executable = @import("inference").Executable;
 
 pub fn main() !void {
     const runtime = try std.heap.page_allocator.create(Executable.Runtime);
@@ -111,9 +111,11 @@ pub fn main() !void {
 Runtime storage is inline in `Executable.Runtime`. Small instances can live on
 the stack; allocate large instances in caller-owned heap or static storage.
 
-Graph functions may live in existing model files. A function such as
-`pub fn define(builder: anytype) void` can be called from `build.zig` and by the
-CLI's Zig frontend. `zgc.frontend` exposes the frontend API to typed build helpers.
+The host exporter calls `define`, validates the graph, and writes semantic
+ZGIR. Zig caches the build outputs. For additional graph dependencies, pass
+`.imports` as in the [MNIST build](examples/mnist-digit-classifier/build.zig).
+If you already have a semantic document, pass `.semantic = builder.finish()`
+instead of `.source` and keep the builder allocator alive through `addGraph`.
 
 ## Compiler commands
 
@@ -155,8 +157,8 @@ Choose the selection objective with `.selection_target` in `addGraph`, or
 limits make selection reproducible; `--search-time` bounds optional search.
 `.frontier_index` or `--frontier-index` explicitly selects a retained candidate.
 
-Sources use owned storage by default. After declaring sources and before
-`finish()`, configure bound inputs or embedded parameters:
+Sources use owned storage by default. To bind inputs or embed parameters,
+call `configureSources` inside `define` after declaring the sources.
 
 ```zig
 builder.configureSources(Sources, &.{

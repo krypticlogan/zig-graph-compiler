@@ -73,8 +73,9 @@ source bytes are copied into that arena. Graph sizes and dimensions are ordinary
 runtime values. `finish()` returns a semantic ZGIR document borrowing the completed
 collections; finish construction and configuration before consuming the document.
 
-The public semantic representation lives in `ir/`. The build runner constructs
-and writes semantic ZGIR, then invokes the compiler. Shared graph, tensor,
+The public semantic representation lives in `ir/`. The build uses a host
+exporter for Zig graph modules or serializes a supplied document directly.
+Both paths feed semantic ZGIR to the compiler. Shared graph, tensor,
 generated-model, and inspection representations live in `core/`.
 
 Optional extensions under `zgc.ext`, such as `zgc.ext.nn` and `zgc.ext.img`,

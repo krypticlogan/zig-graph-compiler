@@ -2,6 +2,11 @@
 //! Keep the public API and internals in one module so Zig types share identity.
 pub const api = @import("zgc/testing/reference_api.zig");
 pub const public_api = @import("root.zig");
+// Example graphs import this module as zgc in the shared test binary.
+pub const Builder = public_api.Builder;
+pub const Expression = public_api.Expression;
+pub const memory = public_api.memory;
+pub const ext = public_api.ext;
 pub const analysis = @import("zgc/compiler/analysis/root.zig");
 pub const planning = @import("zgc/compiler/planning/root.zig");
 pub const search = @import("zgc/compiler/search.zig");

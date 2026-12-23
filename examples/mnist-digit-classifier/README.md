@@ -86,11 +86,10 @@ lifecycle, C header, source policies, and build integration.
 
 `src/classifier-graph.zig` defines the graph used by the build:
 
-1. Instantiate `Builder` with the build allocator and request a typed source
-   facade with `builder.sources(Sources)`.
-2. Define the graph once.
-3. Configure bound inputs and embedded parameters, then pass `builder.finish()`
-   to `addGraph`. The build supplies the resulting `model_executable` module.
+1. Pass the graph source and the `model_params` import to `addGraph`.
+2. The host exporter calls `define` with a `*zgc.Builder`.
+3. The graph binds the input and embeds the parameters. The compiler supplies
+   the resulting `model_executable` module.
 4. Import `model_executable`, initialize `Executable.Runtime`, bind an input, run, and retrieve an
    output view.
 

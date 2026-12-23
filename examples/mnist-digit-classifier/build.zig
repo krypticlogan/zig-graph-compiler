@@ -10,16 +10,12 @@ pub fn build(b: *std.Build) !void {
         .optimize = optimize,
     });
     const zgc_mod = zgc_dep.module("zgc");
-    const model_params_mod = b.createModule(.{
-        .root_source_file = b.path("model_params/params.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    var definition = zgc.Builder.init(b.allocator);
-    @import("src/classifier-graph.zig").Graph(zgc.frontend, @import("model_params/params.zig")).define(&definition);
     const graph = zgc.addGraph(b, zgc_dep, .{
         .name = "digit-classifier",
-        .semantic = definition.finish(),
+        .source = b.path("src/classifier-graph.zig"),
+        .imports = &.{.{ .name = "model_params", .module = b.createModule(.{
+            .root_source_file = b.path("model_params/params.zig"),
+        }) }},
         .target = target,
         .optimize = optimize,
     });
@@ -31,7 +27,6 @@ pub fn build(b: *std.Build) !void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "zgc", .module = zgc_mod },
-            .{ .name = "model_params", .module = model_params_mod },
             .{ .name = "model_executable", .module = graph.module },
         },
     });
@@ -63,7 +58,6 @@ pub fn build(b: *std.Build) !void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "zgc", .module = zgc_mod },
-                .{ .name = "model_params", .module = model_params_mod },
                 .{ .name = "model_executable", .module = graph.module },
                 .{ .name = "raylib", .module = raylib_mod },
             },

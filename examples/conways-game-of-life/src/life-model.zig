@@ -1,5 +1,4 @@
-const zgc = @import("zgc");
-const graph = @import("life-graph.zig").Graph(zgc);
+const graph = @import("life-graph.zig");
 pub const width = graph.width;
 pub const height = graph.height;
 pub const cell_count = graph.cell_count;

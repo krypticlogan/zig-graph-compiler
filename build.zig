@@ -124,13 +124,19 @@ pub fn build(b: *std.Build) void {
         .{ "lbm_graph", "examples/fluid-dynamics/src/lbm-graph.zig" },
         .{ "free_surface_graph", "examples/fluid-dynamics/src/free-surface/graph.zig" },
         .{ "classifier_graph", "examples/mnist-digit-classifier/src/classifier-graph.zig" },
-        .{ "classifier_params", "examples/mnist-digit-classifier/model_params/params.zig" },
     }) |entry| {
-        test_mod.addImport(entry[0], b.createModule(.{
+        const graph_module = b.createModule(.{
             .root_source_file = b.path(entry[1]),
+            .imports = &.{.{ .name = "zgc", .module = internal_mod }},
             .target = target,
             .optimize = optimize,
-        }));
+        });
+        if (comptime std.mem.eql(u8, entry[0], "classifier_graph")) {
+            graph_module.addImport("model_params", b.createModule(.{
+                .root_source_file = b.path("examples/mnist-digit-classifier/model_params/params.zig"),
+            }));
+        }
+        test_mod.addImport(entry[0], graph_module);
     }
 
     const tests = b.addTest(.{

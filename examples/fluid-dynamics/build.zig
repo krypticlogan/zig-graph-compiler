@@ -10,11 +10,9 @@ pub fn build(b: *std.Build) !void {
         .optimize = optimize,
     });
     const zgc_mod = zgc_dep.module("zgc");
-    var lbm_definition = zgc.Builder.init(b.allocator);
-    @import("src/lbm-graph.zig").Graph(zgc.frontend).define(&lbm_definition);
     const lbm_graph = zgc.addGraph(b, zgc_dep, .{
         .name = "lbm",
-        .semantic = lbm_definition.finish(),
+        .source = b.path("src/lbm-graph.zig"),
         .target = target,
         .optimize = optimize,
     });
@@ -69,11 +67,9 @@ pub fn build(b: *std.Build) !void {
     run.step.dependOn(b.getInstallStep());
     b.step("run", "Run the D2Q9 fluid viewer").dependOn(&run.step);
 
-    var free_surface_definition = zgc.Builder.init(b.allocator);
-    @import("src/free-surface/graph.zig").Graph(zgc.frontend).define(&free_surface_definition);
     const free_surface_graph = zgc.addGraph(b, zgc_dep, .{
         .name = "free-surface",
-        .semantic = free_surface_definition.finish(),
+        .source = b.path("src/free-surface/graph.zig"),
         .target = target,
         .optimize = optimize,
     });

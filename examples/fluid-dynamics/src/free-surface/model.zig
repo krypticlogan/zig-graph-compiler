@@ -1,5 +1,4 @@
-const zgc = @import("zgc");
-const graph = @import("graph.zig").Graph(zgc);
+const graph = @import("graph.zig");
 pub const H = graph.H;
 pub const W = graph.W;
 pub const Cell = graph.Cell;

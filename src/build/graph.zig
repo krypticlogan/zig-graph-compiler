@@ -2,7 +2,10 @@ const std = @import("std");
 
 pub const Options = struct {
     name: []const u8,
-    semantic: @import("../zgc/ir/semantic.zig").Document,
+    /// Supply either a host graph source file or an existing document.
+    source: ?std.Build.LazyPath = null,
+    imports: []const std.Build.Module.Import = &.{},
+    semantic: ?@import("../zgc/ir/semantic.zig").Document = null,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.Optimize,
     bind_outputs: bool = false,
@@ -22,7 +25,34 @@ pub const Graph = struct {
 
 /// Write frontend-produced semantic ZGIR, optimize, and specialize for the target.
 pub fn addGraph(b: *std.Build, dependency: *std.Build.Dependency, options: Options) Graph {
-    return addGraphWith(b, dependency.artifact("zgc"), dependency.module("zgc"), options);
+    const compiler = dependency.artifact("zgc");
+    const backend = dependency.module("zgc");
+    const source = options.source orelse return addGraphWith(b, compiler, backend, options);
+    if (options.semantic != null) @panic("supply only one of source and semantic");
+
+    const frontend = dependency.module("zgc_frontend");
+    const model = b.createModule(.{
+        .root_source_file = source,
+        .target = b.graph.host,
+        .optimize = options.optimize,
+        .imports = options.imports,
+    });
+    model.addImport("zgc", frontend);
+    const exporter = b.addExecutable(.{
+        .name = b.fmt("{s}-export", .{options.name}),
+        .root_module = b.createModule(.{
+            .root_source_file = dependency.path("src/artifact/semantic_zgir_exporter.zig"),
+            .target = b.graph.host,
+            .optimize = options.optimize,
+            .imports = &.{
+                .{ .name = "zgc", .module = frontend },
+                .{ .name = "executable", .module = model },
+            },
+        }),
+    });
+    const run = b.addRunArtifact(exporter);
+    const semantic = run.captureStdOut(.{ .basename = b.fmt("{s}.semantic.zgir", .{options.name}) });
+    return optimizeGraph(b, compiler, backend, options, semantic);
 }
 
 pub fn addGraphWith(
@@ -31,10 +61,22 @@ pub fn addGraphWith(
     backend_api: *std.Build.Module,
     options: Options,
 ) Graph {
-    options.semantic.validate() catch |err| @panic(@errorName(err));
+    if (options.source != null or options.imports.len != 0) @panic("graph source imports require addGraph with a source file");
+    const document = options.semantic orelse @panic("supply source or semantic");
+    document.validate() catch |err| @panic(@errorName(err));
     var serialized: std.Io.Writer.Allocating = .init(b.allocator);
-    @import("../zgc/ir/semantic.zig").write(&serialized.writer, options.semantic) catch @panic("cannot serialize semantic ZGIR");
+    @import("../zgc/ir/semantic.zig").write(&serialized.writer, document) catch @panic("cannot serialize semantic ZGIR");
     const semantic = b.addWriteFiles().add(b.fmt("{s}.semantic.zgir", .{options.name}), serialized.written());
+    return optimizeGraph(b, compiler, backend_api, options, semantic);
+}
+
+fn optimizeGraph(
+    b: *std.Build,
+    compiler: *std.Build.Step.Compile,
+    backend_api: *std.Build.Module,
+    options: Options,
+    semantic: std.Build.LazyPath,
+) Graph {
     const optimize = b.addRunArtifact(compiler);
     optimize.addArg("optimize");
     optimize.addFileArg(semantic);

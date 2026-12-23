@@ -1,6 +1,6 @@
 const std = @import("std");
 const rl = @import("raylib");
-const fluid = @import("lbm-graph.zig").Graph(@import("zgc"));
+const fluid = @import("lbm-graph.zig");
 const Runtime = @import("model_executable").Executable.Runtime;
 
 const cell_size = 3;

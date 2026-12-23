@@ -10,11 +10,9 @@ pub fn build(b: *std.Build) !void {
         .optimize = optimize,
     });
     const zgc_mod = zgc_dep.module("zgc");
-    var definition = zgc.Builder.init(b.allocator);
-    @import("src/life-graph.zig").Graph(zgc.frontend).define(&definition);
     const graph = zgc.addGraph(b, zgc_dep, .{
         .name = "life",
-        .semantic = definition.finish(),
+        .source = b.path("src/life-graph.zig"),
         .target = target,
         .optimize = optimize,
     });

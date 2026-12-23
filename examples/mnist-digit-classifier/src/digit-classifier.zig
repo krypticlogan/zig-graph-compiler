@@ -1,5 +1,4 @@
-const zgc = @import("zgc");
-const graph = @import("classifier-graph.zig").Graph(zgc, @import("model_params"));
+const graph = @import("classifier-graph.zig");
 pub const batch_size = graph.batch_size;
 pub const input_size = graph.input_size;
 pub const hidden_size_1 = graph.hidden_size_1;
